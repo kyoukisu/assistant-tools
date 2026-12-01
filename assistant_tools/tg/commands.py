@@ -17,10 +17,16 @@ from typing import Any
 from telethon import TelegramClient
 from telethon import utils
 from telethon.errors import FloodWaitError
+from telethon.errors import InviteHashExpiredError
+from telethon.errors import InviteHashInvalidError
 from telethon.errors import PasswordHashInvalidError
 from telethon.errors import PhoneCodeInvalidError
+from telethon.errors import RPCError
 from telethon.errors import SessionPasswordNeededError
+from telethon.errors import UsernameInvalidError
 from telethon.sessions import StringSession
+from telethon.tl.functions.messages import CheckChatInviteRequest
+from telethon.tl.types import ChatInviteAlready
 from telethon.tl.types import InputPeerSelf
 from telethon.tl.types import PeerChannel
 from telethon.tl.types import PeerChat
@@ -80,35 +86,137 @@ def _parse_marked_peer(peer: str) -> PeerChannel | PeerChat | PeerUser | None:
     return None
 
 
-async def _resolve_peer_entity(client: TelegramClient, peer: str) -> Any:
+async def _resolve_marked_peer(
+    client: TelegramClient, peer: str, marked_peer: PeerChannel | PeerChat | PeerUser
+) -> Any:
+    try:
+        return await client.get_input_entity(marked_peer)
+    except ValueError:
+        pass
+
+    async for dialog in client.iter_dialogs():
+        entity: Any = getattr(dialog, "entity", None)
+        if entity is None:
+            continue
+        if utils.get_peer_id(entity) == utils.get_peer_id(marked_peer):
+            return await client.get_input_entity(entity)
+
+    raise _error(
+        "peer_not_found",
+        (
+            f"Cannot resolve Telegram peer from id {peer}. "
+            "This usually means the peer is not in the local Telethon entity cache yet. "
+            "Use a username/title first, or refresh dialogs so the entity and access hash are cached."
+        ),
+        exit_code=3,
+    )
+
+
+def _dialog_key(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+async def _matching_dialogs(
+    client: TelegramClient, query: str, *, include_partial: bool
+) -> tuple[dict[int, Any], dict[int, Any]]:
+    key: str = _dialog_key(query)
+    exact: dict[int, Any] = {}
+    partial: dict[int, Any] = {}
+    if not key:
+        return exact, partial
+
+    async for dialog in client.iter_dialogs():
+        entity: Any = getattr(dialog, "entity", None)
+        if entity is None:
+            continue
+        title: str = _dialog_key(utils.get_display_name(entity))
+        if title == key:
+            exact[utils.get_peer_id(entity)] = entity
+        elif include_partial:
+            username: str = (getattr(entity, "username", None) or "").casefold()
+            if key in title or key in username:
+                partial[utils.get_peer_id(entity)] = entity
+    return exact, partial
+
+
+def _peer_not_found(peer: str) -> AssistantToolsError:
+    return _error(
+        "peer_not_found",
+        f"No exact Telegram peer found for {peer!r}. "
+        "Use 'kit tg resolve' to list local candidates, then use a marked peer ID or @username.",
+        exit_code=3,
+    )
+
+
+def _ambiguous_peer(peer: str) -> AssistantToolsError:
+    return _error(
+        "peer_ambiguous",
+        f"More than one Telegram dialog has the exact name {peer!r}. "
+        "Use 'kit tg resolve' to list candidates and choose a marked peer ID or @username.",
+        exit_code=3,
+    )
+
+
+async def _resolve_peer(
+    client: TelegramClient, peer: str, *, include_partial: bool = False
+) -> tuple[Any, dict[int, Any], str | None]:
+    peer = peer.strip()
     marked_peer: PeerChannel | PeerChat | PeerUser | None = _parse_marked_peer(peer)
     if marked_peer is not None:
+        return await _resolve_marked_peer(client, peer, marked_peer), {}, None
+    if peer.lower() in {"me", "self"}:
+        return await client.get_input_entity(peer.lower()), {}, None
+
+    username, invite = utils.parse_username(peer)
+    phone: str | None = utils.parse_phone(peer)
+    explicit: bool = bool(utils.USERNAME_RE.match(peer))
+    if invite:
         try:
-            return await client.get_input_entity(marked_peer)
-        except ValueError:
-            pass
-
-        async for dialog in client.iter_dialogs():
-            entity: Any = getattr(dialog, "entity", None)
-            if entity is None:
-                continue
-            if utils.get_peer_id(entity) == utils.get_peer_id(marked_peer):
-                return await client.get_input_entity(entity)
-
+            invitation: Any = await client(CheckChatInviteRequest(username))
+        except (InviteHashExpiredError, InviteHashInvalidError) as err:
+            raise _error(
+                "peer_not_found", "Telegram invite link is invalid or expired.", exit_code=3
+            ) from err
+        if isinstance(invitation, ChatInviteAlready):
+            return invitation.chat, {}, None
         raise _error(
-            "peer_not_found",
-            (
-                f"Cannot resolve Telegram peer from id {peer}. "
-                "This usually means the peer is not in the local Telethon entity cache yet. "
-                "Use a username/title first, or refresh dialogs so the entity and access hash are cached."
-            ),
-            exit_code=3,
+            "peer_not_found", "Join the invited Telegram chat before using it as a peer.", exit_code=3
         )
+    if username or phone:
+        try:
+            entity: Any = await client.get_entity(peer)
+        except (ValueError, UsernameInvalidError):
+            pass
+        else:
+            # Telethon falls back to one cached entity by display name. Verify
+            # that a username/phone lookup did not silently take that path.
+            if phone and getattr(entity, "phone", None) == phone:
+                return entity, {}, None
+            usernames: list[str] = [getattr(entity, "username", None) or ""]
+            usernames.extend(
+                alias.username for alias in (getattr(entity, "usernames", None) or [])
+                if alias.active
+            )
+            if username and any(value.casefold() == username for value in usernames):
+                return entity, {}, None
+    if explicit or phone:
+        raise _peer_not_found(peer)
 
-    try:
-        return await client.get_input_entity(peer)
-    except ValueError:
-        return await client.get_entity(peer)
+    exact, partial = await _matching_dialogs(client, peer, include_partial=include_partial)
+    if len(exact) == 1:
+        return next(iter(exact.values())), {}, None
+    if len(exact) > 1:
+        if include_partial:
+            return None, exact, "ambiguous"
+        raise _ambiguous_peer(peer)
+    if partial:
+        return None, partial, "partial"
+    raise _peer_not_found(peer)
+
+
+async def _resolve_peer_entity(client: TelegramClient, peer: str) -> Any:
+    entity, _, _ = await _resolve_peer(client, peer)
+    return entity
 
 
 def _message_id(value: Any) -> int:
@@ -332,12 +440,23 @@ async def auth_logout(config: ResolvedTgConfig) -> CommandResult:
 
 async def resolve_peer(config: ResolvedTgConfig, peer: str) -> CommandResult:
     async with telegram_client(config) as client:
-        entity: Any = await _resolve_peer_entity(client, peer)
-        return _ok(
-            "tg.resolve",
-            {"chat": normalize_chat(entity)},
-            {"peer": peer, "profile": config.profile},
-        )
+        entity, matches, match = await _resolve_peer(client, peer, include_partial=True)
+        if match is not None:
+            candidates = [
+                {**normalize_chat(candidate), "peer_id": peer_id}
+                for peer_id, candidate in list(matches.items())[:20]
+            ]
+            data: dict[str, Any] = {
+                "candidates": candidates,
+                "candidate_count": len(matches),
+                "match": match,
+            }
+        else:
+            # The ID and self paths can return an input peer without a title.
+            if isinstance(entity, InputPeerSelf) or getattr(entity, "id", None) is None:
+                entity = await client.get_entity(entity)
+            data = {"chat": normalize_chat(entity), "peer_id": utils.get_peer_id(entity)}
+        return _ok("tg.resolve", data, {"peer": peer, "profile": config.profile})
 
 
 async def miniapp_main_url(
@@ -558,13 +677,21 @@ async def participants(config: ResolvedTgConfig, peer: str, limit: int) -> Comma
 
 
 async def history(
-    config: ResolvedTgConfig, peer: str, limit: int, offset_id: int, full: bool
+    config: ResolvedTgConfig,
+    peer: str,
+    limit: int,
+    offset_id: int,
+    full: bool,
+    *,
+    media_only: bool = False,
 ) -> CommandResult:
     async with telegram_client(config) as client:
         entity: Any = await _resolve_peer_entity(client, peer)
         items: list[dict[str, Any]] = []
         async for message in client.iter_messages(entity, limit=limit, offset_id=offset_id):
-            items.append(normalize_message(message, chat_entity=entity, full=full))
+            item = normalize_message(message, chat_entity=entity, full=full)
+            if not media_only or item["media_type"] is not None:
+                items.append(item)
         return _ok(
             "tg.history",
             {"items": items},
@@ -574,6 +701,7 @@ async def history(
                 "offset_id": offset_id,
                 "profile": config.profile,
                 "full": full,
+                **({"media_only": True} if media_only else {}),
             },
         )
 
@@ -1191,3 +1319,5 @@ def run(coro: Any) -> CommandResult:
         raise _error(
             "rate_limited", f"Telegram FloodWait: retry after {err.seconds} seconds"
         ) from err
+    except (RPCError, OSError) as err:
+        raise _error("telegram_error", f"Telegram request failed: {err}") from err

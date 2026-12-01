@@ -4,6 +4,7 @@ import argparse
 import asyncio as _asyncio
 from collections.abc import Callable
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -346,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     tg_auth_import.add_argument("session_string", help="Session string value")
 
     tg_resolve = tg_subparsers.add_parser("resolve", help="Resolve a Telegram peer")
-    tg_resolve.add_argument("peer", help="Username, id, me, or t.me link")
+    tg_resolve.add_argument("peer", help="Username, ID, me, t.me link, or local dialog name fragment")
 
     tg_miniapp = tg_subparsers.add_parser(
         "miniapp", help="Get a Telegram-issued Mini App launch URL"
@@ -419,10 +420,14 @@ def build_parser() -> argparse.ArgumentParser:
     tg_participants.add_argument("--limit", type=int, default=200)
 
     tg_history = tg_subparsers.add_parser("history", help="Read chat history")
-    tg_history.add_argument("peer", help="Peer id, username, or me")
+    tg_history.add_argument("peer", help="Peer ID, username, me, or exact local dialog name")
     tg_history.add_argument("--limit", type=int, default=20)
     tg_history.add_argument("--offset-id", type=int, default=0)
-    tg_history.add_argument("--full", action="store_true", help="Return fuller message objects")
+    tg_history.add_argument("--full", action="store_true", help="Return fuller message objects in JSON")
+    tg_history.add_argument(
+        "--media-only", action="store_true", help="Show attachments within the requested history window"
+    )
+    tg_history.add_argument("--format", choices=("json", "text"), default="json")
 
     tg_get = tg_subparsers.add_parser("get", help="Get message(s) from a chat")
     tg_get.add_argument("peer", help="Peer id or username")
@@ -1243,6 +1248,45 @@ def _request_daemon_with_recovery(request: dict[str, Any], tg_config: Any) -> di
     return _asyncio.run(_daemon_request(request, _SOCK))
 
 
+def _needs_safe_peer_lookup(peer: str) -> bool:
+    if peer in {"me", "self"}:
+        return False
+    try:
+        int(peer)
+    except ValueError:
+        return True
+    return False
+
+
+def _request_peer_daemon(
+    request: dict[str, Any], tg_config: Any, command: str
+) -> dict[str, Any]:
+    from assistant_tools.tg.ipc import SAFE_PEER_PREFIX
+
+    peers: list[str] = [request[k] for k in ("peer", "from_peer", "to_peer") if k in request]
+    peers.extend(request.get("peers", []))
+    if command == "resolve" or any(_needs_safe_peer_lookup(peer) for peer in peers):
+        request = {**request, "cmd": SAFE_PEER_PREFIX + request["cmd"]}
+
+    response = _request_daemon_with_recovery(request, tg_config)
+    if not response.get("ok"):
+        message: str = response.get("error") or "Telegram daemon request failed"
+        error_type: str = response.get("error_type", "telegram_daemon_error")
+        if (
+            request["cmd"].startswith(SAFE_PEER_PREFIX)
+            and message == f"unknown command: {request['cmd']}"
+        ):
+            error_type = "telegram_daemon_outdated"
+            message = (
+                "The running Kit Telegram daemon is out of date. Restart it (or wait for its "
+                "idle shutdown) and retry."
+            )
+        raise AssistantToolsError(
+            message, error_type=error_type, exit_code=response.get("exit_code", 1)
+        )
+    return response
+
+
 def _send_voice_via_daemon(
     tg_config: Any,
     peer: str,
@@ -1260,7 +1304,7 @@ def _send_voice_via_daemon(
         "reply_to": reply_to,
         "full": full,
     }
-    resp = _request_daemon_with_recovery(request, tg_config)
+    resp = _request_peer_daemon(request, tg_config, "send-voice")
     return CommandResult(
         ok=resp.get("ok", False),
         command="tg.send-voice",
@@ -1326,6 +1370,7 @@ def _daemon_middleware(args: Any, tg_config: Any) -> CommandResult | None:
             "limit": args.limit,
             "offset_id": args.offset_id,
             "full": args.full,
+            "media_only": args.media_only,
         }
     elif cmd == "get":
         request = {
@@ -1402,13 +1447,18 @@ def _daemon_middleware(args: Any, tg_config: Any) -> CommandResult | None:
     if request is None:
         return None
 
-    resp = _request_daemon_with_recovery(request, tg_config)
+    resp = _request_peer_daemon(request, tg_config, cmd)
+    data: dict[str, Any] | None = resp.get("data")
+    if cmd == "history" and args.media_only and data is not None:
+        # An older daemon may ignore the flag but still respects the window.
+        items: list[dict[str, Any]] = data["items"]
+        data = {**data, "items": [item for item in items if item.get("media_type")]}
 
     return CommandResult(
         ok=resp.get("ok", False),
         command=f"tg.{cmd}",
         provider="telethon+daemon",
-        data=resp.get("data"),
+        data=data,
         error=resp.get("error"),
         meta={"daemon": True, "profile": tg_config.profile},
     )
@@ -1609,7 +1659,10 @@ def dispatch(
             return tg_commands.run(tg_commands.participants(tg_config, args.peer, args.limit))
         if args.tg_command == "history":
             return tg_commands.run(
-                tg_commands.history(tg_config, args.peer, args.limit, args.offset_id, args.full)
+                tg_commands.history(
+                    tg_config, args.peer, args.limit, args.offset_id, args.full,
+                    media_only=args.media_only,
+                )
             )
         if args.tg_command == "get":
             return tg_commands.run(
@@ -1721,14 +1774,34 @@ def dispatch(
     )
 
 
+def _render_history_text(data: dict[str, Any]) -> None:
+    items: list[dict[str, Any]] = data["items"]
+    for item in items:
+        sender: dict[str, Any] = item.get("from") or {}
+        author: str = sender.get("display_name") or sender.get("username") or "—"
+        date: str = item.get("date") or "—"
+        media: str = item.get("media_type") or "text"
+        text: str = " ".join((item.get("text") or "").split())
+        if len(text) > 160:
+            text = text[:159] + "…"
+        # Keep each row on one line and avoid raw control characters from chat text.
+        row: str = f"{item['message_id']}  {date}  {' '.join(author.split())}  [{media}]"
+        if text:
+            row += f"  {text}"
+        print("".join(char if char.isprintable() else " " for char in row))
+
+
 def main() -> None:
     parser: argparse.ArgumentParser = build_parser()
     args: argparse.Namespace = parser.parse_args()
     config_path: Path | None = args.config
+    text_history: bool = (
+        args.command == "tg" and args.tg_command == "history" and args.format == "text"
+    )
+    exit_code: int = 0
     try:
         config: AppConfig = load_config(config_path)
         result: CommandResult = dispatch(args, config, config_path)
-        emit_result(result)
     except AssistantToolsError as err:
         fallback_command: str = getattr(args, "command", "unknown")
         result = error_result(
@@ -1738,8 +1811,18 @@ def main() -> None:
             message=str(err),
             meta={"command": fallback_command},
         )
-        diagnostics = getattr(err, "shardx_diagnostics", None)
+        diagnostics: dict[str, Any] | None = getattr(err, "shardx_diagnostics", None)
         if isinstance(diagnostics, dict) and result.error is not None:
             result.error.update(diagnostics)
+        exit_code = err.exit_code
+
+    if text_history:
+        if result.ok and result.data is not None:
+            _render_history_text(result.data)
+        else:
+            message: str = (result.error or {}).get("message", "Telegram history request failed")
+            print(f"kit tg history: {message}", file=sys.stderr)
+    else:
         emit_result(result)
-        raise SystemExit(err.exit_code) from err
+    if not result.ok:
+        raise SystemExit(exit_code or 1)

@@ -22,8 +22,10 @@ from assistant_tools.tg.client import _set_daemon_client
 from assistant_tools.tg.client import make_client
 from assistant_tools.tg.config import ResolvedTgConfig
 from assistant_tools.tg.ipc import IPC_STREAM_LIMIT as IPC_STREAM_LIMIT
+from assistant_tools.tg.ipc import SAFE_PEER_PREFIX
 from assistant_tools.tg.ipc import lock_path
 from assistant_tools.tg.ipc import socket_path
+from assistant_tools.utils import AssistantToolsError
 
 IDLE_TIMEOUT: float = 600.0  # 10 minutes
 
@@ -77,7 +79,7 @@ async def handle_client(
     try:
         data: bytes = await reader.readline()
         request: dict[str, Any] = json.loads(data.decode())
-        cmd: str = request.get("cmd", "")
+        cmd: str = request.get("cmd", "").removeprefix(SAFE_PEER_PREFIX)
         result: dict[str, Any] = {"ok": False, "error": f"unknown command: {cmd}"}
 
         if cmd == "ping":
@@ -118,6 +120,7 @@ async def handle_client(
                 tg_config, request["peer"],
                 request.get("limit", 20), request.get("offset_id", 0),
                 request.get("full", False),
+                media_only=request.get("media_only", False),
             )
             result = {"ok": r.ok, "data": r.data, "error": r.error}
 
@@ -211,9 +214,12 @@ async def handle_client(
         writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
         await writer.drain()
     except Exception as exc:
-        traceback.print_exc()
+        err_resp: dict[str, Any] = {"ok": False, "error": str(exc) or type(exc).__name__}
+        if isinstance(exc, AssistantToolsError):
+            err_resp.update(error_type=exc.error_type, exit_code=exc.exit_code)
+        else:
+            traceback.print_exc()
         try:
-            err_resp: dict[str, Any] = {"ok": False, "error": str(exc)}
             writer.write(json.dumps(err_resp, ensure_ascii=False).encode() + b"\n")
             await writer.drain()
         except Exception:

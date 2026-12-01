@@ -17,6 +17,8 @@ import tempfile
 from pathlib import Path
 
 IPC_STREAM_LIMIT: int = 16 * 1024 * 1024
+# Older daemons must reject these requests rather than guess a peer by title.
+SAFE_PEER_PREFIX: str = "safe_peer:"
 
 
 def _runtime_dir() -> Path:

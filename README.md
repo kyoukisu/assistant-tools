@@ -1,6 +1,6 @@
 # assistant-tools
 
-JSON-only CLI toolbox for personal agent workflows.
+JSON-first CLI toolbox for personal agent workflows.
 
 Main command:
 
@@ -19,7 +19,7 @@ Current command groups:
 - `video` — local video/GIF or URL to frames, source metadata, contact sheet, and optional audio transcript
 - `tg` — Telegram CLI via Telethon
 
-All command results go to stdout as JSON.
+Command results go to stdout as JSON by default.
 
 ## Install
 
@@ -314,10 +314,25 @@ kit tg find-dialog "дд джун" --limit 400 --top 10
 kit tg dialogs --limit 20
 kit tg resolve me
 kit tg resolve username
+kit tg resolve "partial dialog name"
 kit tg history me --limit 20
+kit tg history -1001234567890 --limit 40 --media-only --format text
 kit tg get me 1 2 3
 kit tg search me "hello" --limit 20
 ```
+
+A unique exact name in the selected account's dialogs is accepted (case and
+whitespace are normalized). Use `resolve` to list partial matches or duplicate
+exact names; it does not select a peer in either case. Choose the candidate's
+signed `peer_id` or `@username` for the next command. `find-dialog` is a separate
+global search. If an older Telegram daemon is still running after an upgrade,
+name-based requests fail safely until it restarts (it exits after 10 minutes idle).
+
+`history --media-only` shows messages with a recognized `media_type` **within**
+the requested history window; it does not fetch older messages to fill the limit.
+`--format text` prints one line per message (ID, timestamp, sender, media type,
+and a short excerpt), or no lines if the window yields no matches. JSON is the
+default, and `--full` expands its message objects.
 
 ### Telegram actions
 
@@ -407,7 +422,8 @@ download_dir = "~/.local/state/assistant-tools/tg/downloads-alt"
 
 ## Output contract
 
-All commands return JSON to stdout.
+Commands return JSON to stdout by default. `tg history --format text` instead
+prints rows to stdout and errors to stderr. Failed commands exit nonzero.
 
 Success shape:
 

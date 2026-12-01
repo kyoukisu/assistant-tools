@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "assistant-tools"
 version = "0.1.0"
-description = "JSON-only CLI toolbox for search, extract, speech, video, Telegram, and ShardX"
+description = "JSON-first CLI toolbox for search, extract, speech, video, Telegram, and ShardX"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
