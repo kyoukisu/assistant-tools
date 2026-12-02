@@ -330,9 +330,12 @@ name-based requests fail safely until it restarts (it exits after 10 minutes idl
 
 `history --media-only` shows messages with a recognized `media_type` **within**
 the requested history window; it does not fetch older messages to fill the limit.
-`--format text` prints one line per message (ID, timestamp, sender, media type,
-and a short excerpt), or no lines if the window yields no matches. JSON is the
-default, and `--full` expands its message objects.
+`--format text` prints one line per message (ID, timestamp, direction, sender,
+media type, and a short excerpt), or no lines if the window yields no matches.
+JSON is the default, and `--full` expands its message objects. In compact JSON,
+`outgoing` is `true` for outgoing, `false` for incoming, and `null` when the
+direction is unavailable. A dialog's `last_message` also includes its `from`
+author when known.
 
 ### Telegram actions
 

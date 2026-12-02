@@ -10,10 +10,20 @@ from typing import Any
 
 import pytest
 from telethon.tl.functions.messages import CheckChatInviteRequest
-from telethon.tl.types import Chat, ChatInviteAlready, InputPeerSelf, InputPeerUser, PeerUser, User
+from telethon.tl.types import (
+    Chat,
+    ChatInviteAlready,
+    InputPeerSelf,
+    InputPeerUser,
+    PeerChannel,
+    PeerUser,
+    User,
+)
+from telethon.utils import get_peer_id
 
 from assistant_tools import cli
 from assistant_tools.tg import commands, daemon, ipc
+from assistant_tools.tg.normalize import normalize_dialog
 from assistant_tools.utils import AssistantToolsError
 
 
@@ -67,15 +77,18 @@ class FakeTelegram:
     async def iter_messages(self, entity: Any, *, limit: int, offset_id: int) -> Any:
         self.history_window.append((limit, offset_id))
         for message_id in [i for i in range(50, 0, -1) if not offset_id or i < offset_id][:limit]:
-            yield SimpleNamespace(
+            message = SimpleNamespace(
                 id=message_id,
                 date=datetime(2026, 1, 1, tzinfo=UTC),
-                sender=User(id=701, first_name="Neko\nHirasawa"),
+                sender=User(id=704, first_name="Neko\nHirasawa") if message_id != 17 else None,
                 photo=object() if message_id in (49, 17, 7) else None,
                 video=None,
                 document=None,
                 text="reply\nline\x1b plus " + "x" * 170 if message_id == 49 else None,
             )
+            if message_id != 17:
+                message.out = {49: True, 48: False}.get(message_id)
+            yield message
 
     async def send_message(self, entity: Any, text: str, **kwargs: Any) -> Any:
         self.mutations.append(entity)
@@ -162,18 +175,64 @@ def test_cli_history_media_text_and_json_default(
     rows = output.out.splitlines()
     assert output.err == ""
     assert [row.split()[0] for row in rows] == ["49", "17"]
-    assert "Neko Hirasawa  [photo]  reply line" in rows[0]
+    assert "[outgoing]  Neko Hirasawa  [photo]  reply line" in rows[0]
+    assert "[unknown]  —  [photo]" in rows[1]
     assert rows[0].endswith("…")
     assert "\x1b" not in output.out
     assert fake.history_window == [(40, 0)]
 
-    run_cli(monkeypatch, "history", "701", "--limit", "2", "--offset-id", "50")
+    run_cli(monkeypatch, "history", "701", "--limit", "3", "--offset-id", "50")
     payload = json.loads(capsys.readouterr().out)
     assert set(payload) == {"ok", "command", "provider", "data", "error", "meta"}
     assert payload["ok"]
-    assert [item["message_id"] for item in payload["data"]["items"]] == [49, 48]
-    assert payload["data"]["items"][0]["text"].startswith("reply\nline\x1b")
+    items = payload["data"]["items"]
+    assert [item["message_id"] for item in items] == [49, 48, 47]
+    assert [item["outgoing"] for item in items] == [True, False, None]
+    assert items[0]["text"].startswith("reply\nline\x1b")
     assert "media_only" not in payload["meta"]
+
+    run_cli(monkeypatch, "history", "701", "--limit", "3", "--full", "--format", "text")
+    rows = capsys.readouterr().out.splitlines()
+    assert [row.split()[2] for row in rows] == ["[unknown]", "[outgoing]", "[incoming]"]
+
+
+def test_compact_dialog_last_message_direction_and_author() -> None:
+    dialog = SimpleNamespace(entity=User(id=701), unread_count=1)
+    assert normalize_dialog(dialog)["last_message"] is None
+
+    dialog.message = SimpleNamespace(
+        id=49,
+        date=None,
+        sender=User(id=704, first_name="Test", username="test_user"),
+        out=True,
+        photo=object(),
+        video=None,
+        document=None,
+        text="reply\nline",
+    )
+    assert normalize_dialog(dialog)["last_message"] == {
+        "message_id": 49,
+        "date": None,
+        "text": "reply line",
+        "media_type": "photo",
+        "from": {"id": 704, "username": "test_user", "display_name": "Test"},
+        "outgoing": True,
+    }
+
+    dialog.message.sender = SimpleNamespace(id=705, title="Posting channel")
+    assert normalize_dialog(dialog)["last_message"]["from"]["display_name"] == "Posting channel"
+
+    del dialog.message.out
+    dialog.message.sender = None
+    last = normalize_dialog(dialog)["last_message"]
+    assert last["outgoing"] is None
+    assert last["from"] is None
+
+    dialog.message.sender_id = get_peer_id(PeerChannel(705))
+    dialog.message.out = False
+    last = normalize_dialog(dialog)["last_message"]
+    assert last["outgoing"] is False
+    assert last["from"] == {"id": 705, "username": None, "display_name": None}
 
 
 def test_cli_history_errors_are_readable_and_nonzero(
@@ -235,7 +294,9 @@ def test_daemon_window_compatibility_and_safe_name_commands(
         "--format",
         "text",
     )
-    assert capsys.readouterr().out.split()[0] == "49"
+    row = capsys.readouterr().out
+    assert row.split()[0] == "49"
+    assert "[unknown]" in row
 
     with pytest.raises(SystemExit) as err:
         run_cli(monkeypatch, "send", NAME, "never sent")
@@ -263,6 +324,7 @@ def test_daemon_routes_and_filters_before_serializing(fake: FakeTelegram, tmp_pa
                 path,
             )
             assert [item["message_id"] for item in history["data"]["items"]] == [49, 17]
+            assert [item["outgoing"] for item in history["data"]["items"]] == [True, None]
             result = await cli._daemon_request(
                 {"cmd": ipc.SAFE_PEER_PREFIX + "resolve", "peer": NAME}, path
             )

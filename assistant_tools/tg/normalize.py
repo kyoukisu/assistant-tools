@@ -14,6 +14,7 @@ from telethon.tl.types import DocumentAttributeFilename
 from telethon.tl.types import DocumentAttributeSticker
 from telethon.tl.types import DocumentAttributeVideo
 from telethon.tl.types import User
+from telethon.utils import resolve_id  # pyright: ignore[reportUnknownVariableType]
 
 from assistant_tools.tg.client import build_message_link
 
@@ -78,7 +79,7 @@ def compact_user(user: Any) -> dict[str, Any] | None:
     return {
         "id": normalized["id"],
         "username": normalized["username"],
-        "display_name": normalized["display_name"],
+        "display_name": getattr(user, "title", None) or normalized["display_name"],
     }
 
 
@@ -168,6 +169,11 @@ def _excerpt_text(text: str | None, max_chars: int = 220) -> str | None:
     return collapsed[: max_chars - 1] + "…"
 
 
+def _message_outgoing(message: Message) -> bool | None:
+    outgoing: Any = getattr(message, "out", None)
+    return outgoing if isinstance(outgoing, bool) else None
+
+
 def normalize_message(
     message: Message, *, chat_entity: Any | None = None, full: bool = False
 ) -> dict[str, Any]:
@@ -187,6 +193,7 @@ def normalize_message(
             "message_id": message_id,
             "date": iso_datetime(getattr(message, "date", None)),
             "from": compact_user(sender),
+            "outgoing": _message_outgoing(message),
             "text": getattr(message, "text", None),
             "media_type": _media_kind(message),
             "reply_to_message_id": reply_to_message_id,
@@ -201,7 +208,7 @@ def normalize_message(
         "media_type": _media_kind(message),
         "media_group_id": getattr(message, "grouped_id", None),
         "reply_to_message_id": getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
-        "outgoing": bool(getattr(message, "out", False)),
+        "outgoing": _message_outgoing(message),
         "mentioned": bool(getattr(message, "mentioned", False)),
         "has_protected_content": bool(getattr(message, "noforwards", False)),
         "link": build_message_link(chat_id, username, message_id),
@@ -221,25 +228,23 @@ def normalize_dialog(dialog: Dialog, *, full: bool = False) -> dict[str, Any]:
             "unread_count": getattr(dialog, "unread_count", None),
             "unread_mentions_count": getattr(dialog, "unread_mentions_count", None),
         }
-    last_message_text: str | None = None
-    last_message_media_type: str | None = None
-    last_message_date: str | None = None
-    last_message_id: int | None = None
+    last_message: dict[str, Any] | None = None
     if top_message is not None:
-        last_message_text = _excerpt_text(getattr(top_message, "text", None))
-        last_message_media_type = _media_kind(top_message)
-        last_message_date = iso_datetime(getattr(top_message, "date", None))
-        last_message_id = getattr(top_message, "id", None)
+        sender: dict[str, Any] | None = compact_user(getattr(top_message, "sender", None))
+        sender_id: int | None = getattr(top_message, "sender_id", None)
+        if sender is None and sender_id is not None:
+            sender = {"id": resolve_id(sender_id)[0], "username": None, "display_name": None}
+        last_message = {
+            "message_id": getattr(top_message, "id", None),
+            "date": iso_datetime(getattr(top_message, "date", None)),
+            "text": _excerpt_text(getattr(top_message, "text", None)),
+            "media_type": _media_kind(top_message),
+            "from": sender,
+            "outgoing": _message_outgoing(top_message),
+        }
     return {
         "chat": normalize_chat(chat_entity),
-        "last_message": {
-            "message_id": last_message_id,
-            "date": last_message_date,
-            "text": last_message_text,
-            "media_type": last_message_media_type,
-        }
-        if top_message is not None
-        else None,
+        "last_message": last_message,
         "unread_count": getattr(dialog, "unread_count", None),
         "unread_mentions_count": getattr(dialog, "unread_mentions_count", None),
     }

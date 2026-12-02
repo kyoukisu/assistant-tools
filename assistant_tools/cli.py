@@ -1780,12 +1780,18 @@ def _render_history_text(data: dict[str, Any]) -> None:
         sender: dict[str, Any] = item.get("from") or {}
         author: str = sender.get("display_name") or sender.get("username") or "—"
         date: str = item.get("date") or "—"
+        outgoing: Any = item.get("outgoing")
+        direction: str = (
+            "outgoing" if outgoing is True else "incoming" if outgoing is False else "unknown"
+        )
         media: str = item.get("media_type") or "text"
         text: str = " ".join((item.get("text") or "").split())
         if len(text) > 160:
             text = text[:159] + "…"
         # Keep each row on one line and avoid raw control characters from chat text.
-        row: str = f"{item['message_id']}  {date}  {' '.join(author.split())}  [{media}]"
+        row: str = (
+            f"{item['message_id']}  {date}  [{direction}]  {' '.join(author.split())}  [{media}]"
+        )
         if text:
             row += f"  {text}"
         print("".join(char if char.isprintable() else " " for char in row))
