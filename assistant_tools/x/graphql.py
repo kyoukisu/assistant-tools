@@ -28,6 +28,7 @@ FALLBACK_QUERY_IDS: dict[str, str] = {
     "UserByScreenName": "AMIBMjtxEEATh4z8V9GtRg",
     "UserByRestId": "mxaYWwt52eAb6OAzYHMVzg",
     "UserTweets": "7_KBXBpG0zBPRN6UCIV0-w",
+    "UserTweetsAndReplies": "JttRpZ1SFc67ffAiIdivOw",
     "TweetDetail": "dQDdKtt882nl-Km98FJGSQ",
     "Likes": "ZjyvI1V9gajq5eclHCObzA",
     "SearchTimeline": "vLHjqbDv7TPFMBkIIO1nOA",

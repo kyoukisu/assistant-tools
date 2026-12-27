@@ -591,9 +591,9 @@ def build_parser() -> argparse.ArgumentParser:
     x_search.add_argument("--cursor", default=None)
     x_search.add_argument("--full", action="store_true")
 
-    x_tweet = x_subparsers.add_parser("tweet", help="Read a post, its replies, and any X Article")
+    x_tweet = x_subparsers.add_parser("tweet", help="Read a post, its thread context, replies, and any X Article")
     x_tweet.add_argument("target", help="Tweet ID or x.com status URL")
-    x_tweet.add_argument("--replies", type=int, default=20, help="Max total items including focal tweet")
+    x_tweet.add_argument("--replies", type=int, default=20, help="Max replies to return (0 for focal post only)")
     x_tweet.add_argument("--cursor", default=None)
     x_tweet.add_argument("--full", action="store_true")
 
@@ -605,10 +605,16 @@ def build_parser() -> argparse.ArgumentParser:
     x_user_tweets.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
     x_user_tweets.add_argument("--limit", type=int, default=20)
     x_user_tweets.add_argument("--cursor", default=None)
+    x_user_tweets.add_argument("--include-replies", action="store_true", help="Include replies authored by the user")
+    x_user_tweets.add_argument("--no-retweets", action="store_true", help="Exclude reposts from the results")
     x_user_tweets.add_argument("--full", action="store_true")
 
-    x_user_likes = x_subparsers.add_parser("user-likes", help="Fetch posts liked by a user")
-    x_user_likes.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+    x_user_likes = x_subparsers.add_parser(
+        "user-likes",
+        aliases=["likes"],
+        help="Fetch liked posts (defaults to the authenticated account; others are private on X)",
+    )
+    x_user_likes.add_argument("target", nargs="?", default=None, help="Optional @handle, ID, or profile URL (defaults to self)")
     x_user_likes.add_argument("--limit", type=int, default=20)
     x_user_likes.add_argument("--cursor", default=None)
     x_user_likes.add_argument("--full", action="store_true")
@@ -633,7 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     x_subparsers.add_parser("lists", help="List owned and subscribed X Lists")
 
     x_list_tweets = x_subparsers.add_parser("list-tweets", help="Fetch posts from an X List")
-    x_list_tweets.add_argument("list_id", help="Numeric X List ID")
+    x_list_tweets.add_argument("list_id", help="Numeric X List ID or https://x.com/i/lists/<id> URL")
     x_list_tweets.add_argument("--limit", type=int, default=20)
     x_list_tweets.add_argument("--cursor", default=None)
     x_list_tweets.add_argument("--full", action="store_true")
@@ -642,7 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     x_news.add_argument("--limit", type=int, default=20)
 
     x_post = x_subparsers.add_parser("post", help="Publish a post, reply, or quote (with optional media)")
-    x_post.add_argument("text", help="Post text (>280 weighted chars routes to NoteTweet)")
+    x_post.add_argument("text", nargs="?", default="", help="Post text (>280 weighted chars routes to NoteTweet)")
+    x_post.add_argument("--text-file", default=None, help="Read post text from file path (or '-' for stdin)")
     x_post.add_argument("--reply-to", default=None, help="Tweet ID or URL to reply to")
     x_post.add_argument("--quote", default=None, help="Tweet ID or URL to quote")
     x_post.add_argument("--media", action="append", type=Path, default=None, help="Image/video path (repeatable, up to 4)")
@@ -1947,8 +1954,10 @@ def dispatch(
                 limit=args.limit,
                 cursor=args.cursor,
                 full=args.full,
+                include_replies=args.include_replies,
+                no_retweets=args.no_retweets,
             )
-        if args.x_command == "user-likes":
+        if args.x_command in ("user-likes", "likes"):
             return x_commands.user_likes(
                 config,
                 target=args.target,
@@ -1992,6 +2001,7 @@ def dispatch(
             return x_commands.post(
                 config,
                 text=args.text,
+                text_file=args.text_file,
                 reply_to=args.reply_to,
                 quote=args.quote,
                 media=args.media,

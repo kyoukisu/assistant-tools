@@ -62,6 +62,30 @@ _VIDEO_PROCESS_TIMEOUT = 300
 _CT_CACHE_TTL = 3600
 
 
+def _detect_media_mime(file_path: Path) -> str:
+    guessed = mimetypes.guess_type(str(file_path))[0] or ""
+    if guessed in _SUPPORTED_IMAGE_TYPES or guessed in _SUPPORTED_VIDEO_TYPES:
+        return guessed
+    try:
+        head = file_path.read_bytes()[:16]
+    except OSError:
+        return guessed
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        return "video/quicktime" if brand == b"qt  " else "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return guessed
+
+
 def _import_x_deps() -> tuple[Any, Any, Any, Any, Any]:
     try:
         import bs4  # type: ignore[import-not-found]
@@ -297,8 +321,18 @@ class XClient:
             except Exception:
                 continue
 
+    def _reset_ct_cache(self) -> None:
+        self._client_transaction = None
+        self._ct_init_attempted = False
+        try:
+            self._ct_cache_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _build_headers(self, url: str, method: str) -> dict[str, str]:
         self._ensure_client_transaction()
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        sec_fetch_site = "same-origin" if host in ("", "x.com") else "same-site"
         headers: dict[str, str] = {
             **self._base_chrome_headers,
             "Authorization": f"Bearer {BEARER_TOKEN}",
@@ -311,7 +345,7 @@ class XClient:
             "Accept": "*/*",
             "Sec-Fetch-Dest": "empty",
             "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Site": sec_fetch_site,
         }
         if method == "POST":
             headers["Content-Type"] = "application/json"
@@ -328,12 +362,25 @@ class XClient:
         if tid:
             headers["X-Client-Transaction-Id"] = tid
         elif method == "POST" and os.environ.get("TWITTER_ALLOW_UNSIGNED") != "1":
-            raise XError(
-                "x_unsigned_write_refused",
-                "Refusing unsigned write: x-client-transaction-id could not be initialized",
-                exit_code=4,
-                hint="X rejects unsigned POST requests with automation flags. Check connectivity to x.com/i/jf/ or set TWITTER_ALLOW_UNSIGNED=1 to override.",
-            )
+            # If a cached transaction.json failed to produce a valid ID, drop it once and retry bootstrap.
+            if self._ct_cache_path().is_file():
+                self._reset_ct_cache()
+                self._ensure_client_transaction()
+                if self._client_transaction is not None and url:
+                    try:
+                        path = urllib.parse.urlparse(url).path
+                        tid = str(self._client_transaction.generate_transaction_id(method=method, path=path))
+                    except Exception:
+                        tid = None
+            if tid:
+                headers["X-Client-Transaction-Id"] = tid
+            else:
+                raise XError(
+                    "x_unsigned_write_refused",
+                    "Refusing unsigned write: x-client-transaction-id could not be initialized",
+                    exit_code=4,
+                    hint="X rejects unsigned POST requests with automation flags. Check connectivity to x.com/i/jf/ or set TWITTER_ALLOW_UNSIGNED=1 to override.",
+                )
         return headers
 
     def _try_refresh_auth(self) -> bool:
@@ -526,6 +573,7 @@ class XClient:
         start_cursor: str | None = None,
         full: bool = False,
         truncate: bool = True,
+        item_filter: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         if limit <= 0:
             return [], None
@@ -555,16 +603,20 @@ class XClient:
                 data = self._graphql_get(operation_name, variables, FEATURES, field_toggles)
 
             page_tweets, next_cursor = parse_timeline_response(data, get_instructions, full=full)
-            added = 0
+            raw_new = 0
             for t in page_tweets:
                 tid = str(t.get("id") or "")
                 if tid and tid not in seen_ids:
                     seen_ids.add(tid)
-                    tweets.append(t)
-                    added += 1
+                    raw_new += 1
+                    if item_filter is None or item_filter(t):
+                        tweets.append(t)
 
+            if raw_new == 0:
+                cursor = None
+                break
             cursor = next_cursor
-            if len(tweets) >= limit or not cursor or added == 0:
+            if len(tweets) >= limit or not cursor:
                 break
 
         if truncate:
@@ -608,8 +660,11 @@ class XClient:
                     seen.add(uid)
                     users.append(u)
                     added += 1
+            if added == 0:
+                cursor = None
+                break
             cursor = next_cursor
-            if len(users) >= limit or not cursor or added == 0:
+            if len(users) >= limit or not cursor:
                 break
 
         return users[:limit], cursor
@@ -709,17 +764,97 @@ class XClient:
             full=full,
         )
 
-    def fetch_tweet_detail(
+    def fetch_search_people(
         self,
-        tweet_id: str,
+        query: str,
         *,
         limit: int = 20,
         cursor: str | None = None,
         full: bool = False,
-    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str | None]:
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        if limit <= 0:
+            return [], None
+        users: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        next_cur = cursor
+        max_pages = max(1, min(10, (limit + 19) // 20 + 1))
+
+        for _ in range(max_pages):
+            variables: dict[str, Any] = {
+                "rawQuery": query,
+                "querySource": "typed_query",
+                "product": "People",
+                "count": min(limit + 5, 40),
+            }
+            if next_cur:
+                variables["cursor"] = next_cur
+            data = self._graphql_post("SearchTimeline", variables, FEATURES)
+            page_users, page_cursor = parse_user_list_response(
+                data,
+                lambda d: deep_get(d, "data", "search_by_raw_query", "search_timeline", "timeline", "instructions"),
+                full=full,
+            )
+            added = 0
+            for u in page_users:
+                uid = str(u.get("id") or "")
+                if uid and uid not in seen:
+                    seen.add(uid)
+                    users.append(u)
+                    added += 1
+            if added == 0:
+                next_cur = None
+                break
+            next_cur = page_cursor
+            if len(users) >= limit or not next_cur:
+                break
+
+        return users[:limit], next_cur
+
+    def fetch_tweet_detail(
+        self,
+        tweet_id: str,
+        *,
+        replies_limit: int = 20,
+        cursor: str | None = None,
+        full: bool = False,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], str | None]:
+        if cursor is not None:
+            if replies_limit <= 0:
+                return None, [], [], None
+            tweets, next_cursor = self._fetch_timeline(
+                "TweetDetail",
+                replies_limit,
+                lambda d: deep_get(d, "data", "tweetResult", "result", "timeline", "instructions")
+                or deep_get(d, "data", "threaded_conversation_with_injections_v2", "instructions"),
+                extra_variables={
+                    "focalTweetId": tweet_id,
+                    "referrer": "tweet",
+                    "with_rux_injections": False,
+                    "includePromotedContent": False,
+                    "rankingMode": "Relevance",
+                    "withCommunity": True,
+                    "withQuickPromoteEligibilityTweetFields": True,
+                    "withBirdwatchNotes": True,
+                    "withVoice": True,
+                },
+                override_base_variables=True,
+                field_toggles={
+                    "withArticleRichContentState": True,
+                    "withArticlePlainText": True,
+                    "withGrokAnalyze": False,
+                    "withDisallowedReplyControls": False,
+                },
+                start_cursor=cursor,
+                full=full,
+                truncate=True,
+            )
+            return None, [], tweets, next_cursor
+
+        # Always fetch at least one page so --replies 0 still retrieves the focal tweet (and parent thread).
+        fetch_limit = max(1, replies_limit + 1)
         tweets, next_cursor = self._fetch_timeline(
             "TweetDetail",
-            limit,
+            fetch_limit,
             lambda d: deep_get(d, "data", "tweetResult", "result", "timeline", "instructions")
             or deep_get(d, "data", "threaded_conversation_with_injections_v2", "instructions"),
             extra_variables={
@@ -740,18 +875,20 @@ class XClient:
                 "withGrokAnalyze": False,
                 "withDisallowedReplyControls": False,
             },
-            start_cursor=cursor,
+            start_cursor=None,
             full=full,
-            truncate=cursor is not None,
+            truncate=False,
         )
-        if cursor is not None:
-            return None, tweets, next_cursor
 
-        focal = next((t for t in tweets if t.get("id") == tweet_id), None)
-        if focal is None:
+        focal_idx = next((idx for idx, t in enumerate(tweets) if t.get("id") == tweet_id), None)
+        if focal_idx is None:
             raise XError("x_not_found", f"Tweet {tweet_id} not found or deleted", exit_code=3, http_status=404)
-        replies = [t for t in tweets if t.get("id") != tweet_id][: max(0, limit - 1)]
-        return focal, replies, next_cursor
+        focal = tweets[focal_idx]
+        ancestors = tweets[:focal_idx]
+        if replies_limit <= 0:
+            return focal, ancestors, [], None
+        replies = tweets[focal_idx + 1 :][:replies_limit]
+        return focal, ancestors, replies, next_cursor
 
     def fetch_user_tweets(
         self,
@@ -760,9 +897,13 @@ class XClient:
         limit: int = 20,
         cursor: str | None = None,
         full: bool = False,
+        include_replies: bool = False,
+        no_retweets: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None]:
+        op = "UserTweetsAndReplies" if include_replies else "UserTweets"
+        item_filter = (lambda t: "retweeted_by" not in t) if no_retweets else None
         return self._fetch_timeline(
-            "UserTweets",
+            op,
             limit,
             lambda d: deep_get(d, "data", "user", "result", "timeline", "timeline", "instructions")
             or deep_get(d, "data", "user", "result", "timeline_v2", "timeline", "instructions"),
@@ -775,6 +916,7 @@ class XClient:
             },
             start_cursor=cursor,
             full=full,
+            item_filter=item_filter,
         )
 
     def fetch_user_likes(
@@ -851,6 +993,7 @@ class XClient:
             if not isinstance(instructions, list):
                 break
             cursor = None
+            added = 0
             for instruction in instructions:
                 if not isinstance(instruction, dict):
                     continue
@@ -875,6 +1018,7 @@ class XClient:
                             continue
                         lid = str(raw.get("id_str") or "")
                         if lid and lid not in lists:
+                            added += 1
                             lists[lid] = {
                                 "id": lid,
                                 "name": str(raw.get("name") or ""),
@@ -883,7 +1027,7 @@ class XClient:
                                 "subscribers": parse_int(raw.get("subscriber_count")),
                                 "private": str(raw.get("mode") or "").lower() == "private",
                             }
-            if not cursor or cursor in seen_cursors:
+            if added == 0 or not cursor or cursor in seen_cursors:
                 break
             seen_cursors.add(cursor)
         return list(lists.values())
@@ -940,7 +1084,7 @@ class XClient:
         if file_size <= 0:
             raise XError("x_media_error", f"Media file is empty: {file_path}", exit_code=2)
 
-        media_type = mimetypes.guess_type(str(file_path))[0] or ""
+        media_type = _detect_media_mime(file_path)
         is_video = media_type in _SUPPORTED_VIDEO_TYPES
         if media_type.startswith("video/"):
             if not is_video:
@@ -955,7 +1099,7 @@ class XClient:
                 raise XError("x_media_error", f"Image exceeds 5 MB limit ({file_size / 1048576:.1f} MB)", exit_code=2)
             category = "tweet_gif" if media_type == "image/gif" else "tweet_image"
 
-        upload_url = "https://upload.twitter.com/i/media/upload.json"
+        upload_url = "https://upload.x.com/i/media/upload.json"
         init_res = self._request(
             "POST",
             upload_url,
@@ -1067,25 +1211,43 @@ class XClient:
         self._graphql_post("DeleteTweet", {"tweet_id": tweet_id, "dark_request": False})
         self._write_delay()
 
-    def like_tweet(self, tweet_id: str) -> None:
-        self._graphql_post("FavoriteTweet", {"tweet_id": tweet_id})
+    def like_tweet(self, tweet_id: str) -> bool:
+        try:
+            self._graphql_post("FavoriteTweet", {"tweet_id": tweet_id})
+        except XError as exc:
+            if exc.code == "x_already_done":
+                return True
+            raise
         self._write_delay()
+        return False
 
     def unlike_tweet(self, tweet_id: str) -> None:
         self._graphql_post("UnfavoriteTweet", {"tweet_id": tweet_id, "dark_request": False})
         self._write_delay()
 
-    def retweet(self, tweet_id: str) -> None:
-        self._graphql_post("CreateRetweet", {"tweet_id": tweet_id, "dark_request": False})
+    def retweet(self, tweet_id: str) -> bool:
+        try:
+            self._graphql_post("CreateRetweet", {"tweet_id": tweet_id, "dark_request": False})
+        except XError as exc:
+            if exc.code == "x_already_done":
+                return True
+            raise
         self._write_delay()
+        return False
 
     def unretweet(self, tweet_id: str) -> None:
         self._graphql_post("DeleteRetweet", {"source_tweet_id": tweet_id, "dark_request": False})
         self._write_delay()
 
-    def bookmark_tweet(self, tweet_id: str) -> None:
-        self._graphql_post("CreateBookmark", {"tweet_id": tweet_id})
+    def bookmark_tweet(self, tweet_id: str) -> bool:
+        try:
+            self._graphql_post("CreateBookmark", {"tweet_id": tweet_id})
+        except XError as exc:
+            if exc.code == "x_already_done":
+                return True
+            raise
         self._write_delay()
+        return False
 
     def unbookmark_tweet(self, tweet_id: str) -> None:
         self._graphql_post("DeleteBookmark", {"tweet_id": tweet_id})

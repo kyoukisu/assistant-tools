@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 import re
 from typing import Any
 import unicodedata
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from assistant_tools.x.errors import XError
 from assistant_tools.x.graphql import CREATE_NOTE_TWEET_OPERATION, CREATE_TWEET_OPERATION
@@ -50,6 +51,7 @@ _EMOJI_BASES = {0x203C, 0x2049, 0x2122, 0x2139, 0x3030, 0x303D, 0x3297, 0x3299}
 _TEXT_DEFAULT_EMOJI_BASES = {0x00A9, 0x00AE}
 
 _STATUS_URL_RE = re.compile(r"/(?:status|statuses)/(\d+)")
+_LIST_URL_RE = re.compile(r"/lists/(\d+)")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
 
 
@@ -65,6 +67,21 @@ def normalize_tweet_id(value: str) -> str:
         f"Invalid tweet ID or URL: {value!r}",
         exit_code=2,
         hint="Pass a numeric tweet ID or an x.com/<user>/status/<id> URL.",
+    )
+
+
+def normalize_list_id(value: str) -> str:
+    raw = value.strip()
+    if raw.isdigit():
+        return raw
+    match = _LIST_URL_RE.search(raw)
+    if match:
+        return match.group(1)
+    raise XError(
+        "x_invalid_input",
+        f"Invalid list ID or URL: {value!r}",
+        exit_code=2,
+        hint="Pass a numeric X List ID or an https://x.com/i/lists/<id> URL.",
     )
 
 
@@ -122,6 +139,70 @@ def _opt_str(value: Any) -> str | None:
 
 def _opt_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+def _format_iso_timestamp(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.strptime(text, "%a %b %d %H:%M:%S %z %Y").astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return text
+
+
+def _clean_tweet_text(
+    text: str,
+    actual_data: dict[str, Any],
+    actual_legacy: dict[str, Any],
+    *,
+    quoted_id: str | None = None,
+) -> tuple[str, list[str]]:
+    """Expand t.co URLs in text and strip redundant trailing media/quote t.co links."""
+    url_entities: list[dict[str, Any]] = []
+    for raw_list in (
+        deep_get(actual_data, "note_tweet", "note_tweet_results", "result", "entity_set", "urls"),
+        deep_get(actual_legacy, "entities", "urls"),
+    ):
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if isinstance(entry, dict):
+                    url_entities.append(entry)
+
+    cleaned = text
+    expanded_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for entity in url_entities:
+        short = _opt_str(entity.get("url"))
+        expanded = _opt_str(entity.get("expanded_url"))
+        if not expanded:
+            continue
+        is_quote_link = bool(quoted_id and _STATUS_URL_RE.search(expanded) and _STATUS_URL_RE.search(expanded).group(1) == quoted_id)  # type: ignore[union-attr]
+        if short and short in cleaned:
+            if is_quote_link:
+                cleaned = cleaned.replace(short, "")
+            else:
+                cleaned = cleaned.replace(short, expanded)
+        if not is_quote_link and expanded not in seen_urls:
+            seen_urls.add(expanded)
+            expanded_urls.append(expanded)
+
+    for media_list in (
+        deep_get(actual_legacy, "extended_entities", "media"),
+        deep_get(actual_legacy, "entities", "media"),
+    ):
+        if not isinstance(media_list, list):
+            continue
+        for item in media_list:
+            if not isinstance(item, dict):
+                continue
+            media_short = _opt_str(item.get("url"))
+            if media_short and media_short in cleaned:
+                cleaned = cleaned.replace(media_short, "")
+
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned).strip()
+    return cleaned, expanded_urls
 
 
 def _trim_url_end(url: str) -> int:
@@ -380,7 +461,8 @@ def parse_user_result(user_data: dict[str, Any], *, full: bool = False) -> dict[
     if full:
         out["location"] = str(location_obj.get("location") or legacy.get("location") or "")
         out["website"] = str(
-            deep_get(legacy, "entities", "url", "urls", 0, "expanded_url")
+            deep_get(profile_bio, "entities", "url", "urls", 0, "expanded_url")
+            or deep_get(legacy, "entities", "url", "urls", 0, "expanded_url")
             or website.get("url")
             or ""
         )
@@ -388,7 +470,7 @@ def parse_user_result(user_data: dict[str, Any], *, full: bool = False) -> dict[
             parse_int(legacy.get("favourites_count")),
             parse_int(action_counts.get("favorites_count")),
         )
-        out["created_at"] = str(core.get("created_at") or legacy.get("created_at") or "")
+        out["created_at"] = _format_iso_timestamp(core.get("created_at") or legacy.get("created_at"))
         out["avatar_url"] = str(avatar.get("image_url") or legacy.get("profile_image_url_https") or "")
     return out
 
@@ -466,12 +548,21 @@ def parse_tweet_result(
         author["followers"] = parse_int(actual_user_legacy.get("followers_count"))
 
     note_text = deep_get(actual_data, "note_tweet", "note_tweet_results", "result", "text")
-    text = str(note_text or actual_legacy.get("full_text") or "")
+    raw_text = str(note_text or actual_legacy.get("full_text") or "")
+
+    quoted = deep_get(actual_data, "quoted_status_result", "result")
+    quoted_parsed = (
+        parse_tweet_result(quoted, full=full, depth=depth + 1)
+        if isinstance(quoted, dict)
+        else None
+    )
+    quoted_id = str(quoted_parsed["id"]) if quoted_parsed else None
+    text, urls = _clean_tweet_text(raw_text, actual_data, actual_legacy, quoted_id=quoted_id)
 
     out: dict[str, Any] = {
         "id": tweet_id,
         "url": f"https://x.com/{handle}/status/{tweet_id}",
-        "created_at": str(actual_legacy.get("created_at") or ""),
+        "created_at": _format_iso_timestamp(actual_legacy.get("created_at")),
         "author": author,
         "text": text,
         "metrics": {
@@ -498,19 +589,11 @@ def parse_tweet_result(
     if media:
         out["media"] = media
 
-    urls = [
-        str(u.get("expanded_url") or "")
-        for u in (deep_get(actual_legacy, "entities", "urls") or [])
-        if isinstance(u, dict) and u.get("expanded_url")
-    ]
     if urls:
         out["urls"] = urls
 
-    quoted = deep_get(actual_data, "quoted_status_result", "result")
-    if isinstance(quoted, dict):
-        quoted_parsed = parse_tweet_result(quoted, full=full, depth=depth + 1)
-        if quoted_parsed:
-            out["quoted"] = quoted_parsed
+    if quoted_parsed:
+        out["quoted"] = quoted_parsed
 
     article_title, article_text = _extract_article(actual_data)
     if article_title or article_text:
@@ -621,6 +704,14 @@ def parse_user_list_response(
                 parsed = parse_user_result(user_result, full=full)
                 if parsed:
                     users.append(parsed)
+            nested_items = content.get("items")
+            if isinstance(nested_items, list):
+                for nested in nested_items:
+                    nested_user = deep_get(nested, "item", "itemContent", "user_results", "result")
+                    if isinstance(nested_user, dict):
+                        parsed = parse_user_result(nested_user, full=full)
+                        if parsed:
+                            users.append(parsed)
 
     return users, next_cursor
 
@@ -657,7 +748,7 @@ def parse_explore_news(instructions: Any, *, limit: int = 20) -> list[dict[str, 
                 seen.add(name)
                 url = _opt_str(deep_get(cand, "trend_url", "url")) or ""
                 if url and not url.startswith(("http://", "https://")):
-                    url = f"https://x.com/search?q={name}"
+                    url = f"https://x.com/search?q={quote(name, safe='')}"
                 story: dict[str, Any] = {"title": name}
                 desc = _opt_str(deep_get(cand, "trend_metadata", "meta_description"))
                 if desc and desc != name:

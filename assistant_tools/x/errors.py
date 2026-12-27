@@ -190,7 +190,7 @@ def classify_x_error_code(
         return XError(
             "x_already_done",
             f"Action was already completed (code {x_code}): {x_message}",
-            exit_code=0,
+            exit_code=3,
             http_status=http_status,
             x_code=x_code,
         )

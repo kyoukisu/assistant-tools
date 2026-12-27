@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -16,7 +17,13 @@ from assistant_tools.x.cookies import (
     sync_cookies_from_cdp,
 )
 from assistant_tools.x.errors import XError
-from assistant_tools.x.parser import normalize_tweet_id, normalize_user_identifier
+from assistant_tools.x.parser import normalize_list_id, normalize_tweet_id, normalize_user_identifier
+
+
+def _validate_limit(limit: int, *, minimum: int = 1, name: str = "limit") -> int:
+    if limit < minimum:
+        raise XError("x_invalid_input", f"--{name} must be >= {minimum} (got {limit})", exit_code=2)
+    return limit
 
 
 def _ok(command: str, data: dict[str, Any], meta: dict[str, Any] | None = None) -> CommandResult:
@@ -85,6 +92,12 @@ def auth_status(config: AppConfig, *, cdp_url: str | None = None, verify: bool =
     if verify:
         client = XClient(config.x, cookies=bundle, cdp_url_override=cdp_url, proxy=config.network.proxy or None)
         data["account"] = client.fetch_me()
+        active = client.cookie_bundle
+        data["source"] = active.source
+        data["stale_cache"] = active.stale_cache
+        data["cookie_count"] = active.cookie_count
+        if active.fetched_at is not None:
+            data["cache_age_seconds"] = max(0, int(time.time() - active.fetched_at))
     return _ok("x.auth.status", data)
 
 
@@ -106,6 +119,7 @@ def feed(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     client = _client(config)
     tweets, next_cursor = client.fetch_feed(feed_type=feed_type, limit=limit, cursor=cursor, full=full)
     return _ok(
@@ -124,7 +138,15 @@ def search(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     client = _client(config)
+    if tab.lower() == "people":
+        users, next_cursor = client.fetch_search_people(query, limit=limit, cursor=cursor, full=full)
+        return _ok(
+            "x.search",
+            {"users": users, "count": len(users), "next_cursor": next_cursor},
+            {"query": query, "tab": tab, "limit": limit, "full": full},
+        )
     tweets, next_cursor = client.fetch_search(query, tab=tab, limit=limit, cursor=cursor, full=full)
     return _ok(
         "x.search",
@@ -141,18 +163,27 @@ def tweet(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit, minimum=0, name="replies")
     tweet_id = normalize_tweet_id(target)
     client = _client(config)
-    focal, replies, next_cursor = client.fetch_tweet_detail(tweet_id, limit=limit, cursor=cursor, full=full)
+    focal, ancestors, replies, next_cursor = client.fetch_tweet_detail(
+        tweet_id,
+        replies_limit=limit,
+        cursor=cursor,
+        full=full,
+    )
+    payload: dict[str, Any] = {
+        "tweet": focal,
+        "replies": replies,
+        "reply_count": len(replies),
+        "next_cursor": next_cursor,
+    }
+    if ancestors:
+        payload["ancestors"] = ancestors
     return _ok(
         "x.tweet",
-        {
-            "tweet": focal,
-            "replies": replies,
-            "reply_count": len(replies),
-            "next_cursor": next_cursor,
-        },
-        {"tweet_id": tweet_id, "limit": limit, "full": full},
+        payload,
+        {"tweet_id": tweet_id, "replies_limit": limit, "full": full},
     )
 
 
@@ -170,29 +201,51 @@ def user_tweets(
     limit: int = 20,
     cursor: str | None = None,
     full: bool = False,
+    include_replies: bool = False,
+    no_retweets: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     ident = normalize_user_identifier(target)
     client = _client(config)
     user_id = client.resolve_user_id(ident)
-    tweets, next_cursor = client.fetch_user_tweets(user_id, limit=limit, cursor=cursor, full=full)
+    tweets, next_cursor = client.fetch_user_tweets(
+        user_id,
+        limit=limit,
+        cursor=cursor,
+        full=full,
+        include_replies=include_replies,
+        no_retweets=no_retweets,
+    )
     return _ok(
         "x.user-tweets",
         {"user_id": user_id, "tweets": tweets, "count": len(tweets), "next_cursor": next_cursor},
-        {"target": ident, "limit": limit, "full": full},
+        {
+            "target": ident,
+            "limit": limit,
+            "full": full,
+            "include_replies": include_replies,
+            "no_retweets": no_retweets,
+        },
     )
 
 
 def user_likes(
     config: AppConfig,
     *,
-    target: str,
+    target: str | None = None,
     limit: int = 20,
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
-    ident = normalize_user_identifier(target)
+    _validate_limit(limit)
     client = _client(config)
-    user_id = client.resolve_user_id(ident)
+    if target:
+        ident = normalize_user_identifier(target)
+        user_id = client.resolve_user_id(ident)
+    else:
+        profile = client.fetch_me()
+        ident = str(profile.get("handle") or profile["id"])
+        user_id = str(profile["id"])
     tweets, next_cursor = client.fetch_user_likes(user_id, limit=limit, cursor=cursor, full=full)
     return _ok(
         "x.user-likes",
@@ -209,6 +262,7 @@ def followers(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     ident = normalize_user_identifier(target)
     client = _client(config)
     user_id = client.resolve_user_id(ident)
@@ -228,6 +282,7 @@ def following(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     ident = normalize_user_identifier(target)
     client = _client(config)
     user_id = client.resolve_user_id(ident)
@@ -246,6 +301,7 @@ def bookmarks(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
+    _validate_limit(limit)
     client = _client(config)
     tweets, next_cursor = client.fetch_bookmarks(limit=limit, cursor=cursor, full=full)
     return _ok(
@@ -269,18 +325,19 @@ def list_tweets(
     cursor: str | None = None,
     full: bool = False,
 ) -> CommandResult:
-    if not list_id.strip().isdigit():
-        raise XError("x_invalid_input", f"Invalid list ID: {list_id!r}", exit_code=2)
+    _validate_limit(limit)
+    resolved_id = normalize_list_id(list_id)
     client = _client(config)
-    tweets, next_cursor = client.fetch_list_tweets(list_id.strip(), limit=limit, cursor=cursor, full=full)
+    tweets, next_cursor = client.fetch_list_tweets(resolved_id, limit=limit, cursor=cursor, full=full)
     return _ok(
         "x.list-tweets",
-        {"list_id": list_id.strip(), "tweets": tweets, "count": len(tweets), "next_cursor": next_cursor},
+        {"list_id": resolved_id, "tweets": tweets, "count": len(tweets), "next_cursor": next_cursor},
         {"limit": limit, "full": full},
     )
 
 
 def news(config: AppConfig, *, limit: int = 20) -> CommandResult:
+    _validate_limit(limit)
     client = _client(config)
     stories = client.fetch_news(limit=limit)
     return _ok("x.news", {"stories": stories, "count": len(stories)}, {"limit": limit})
@@ -289,15 +346,29 @@ def news(config: AppConfig, *, limit: int = 20) -> CommandResult:
 def post(
     config: AppConfig,
     *,
-    text: str,
+    text: str = "",
+    text_file: str | None = None,
     reply_to: str | None = None,
     quote: str | None = None,
     media: list[Path] | None = None,
 ) -> CommandResult:
-    cleaned = text.strip()
+    if text_file is not None:
+        if text.strip():
+            raise XError("x_invalid_input", "Provide either positional text or --text-file, not both", exit_code=2)
+        if text_file == "-":
+            raw_text = sys.stdin.read()
+        else:
+            path = Path(text_file).expanduser()
+            if not path.is_file():
+                raise XError("x_invalid_input", f"Text file not found: {path}", exit_code=2)
+            raw_text = path.read_text(encoding="utf-8")
+    else:
+        raw_text = text
+
+    cleaned = raw_text.strip()
     media_list = list(media or [])
     if not cleaned and not media_list:
-        raise XError("x_invalid_input", "Post requires text or at least one --media file", exit_code=2)
+        raise XError("x_invalid_input", "Post requires text, --text-file, or at least one --media file", exit_code=2)
     if len(media_list) > 4:
         raise XError("x_invalid_input", "X allows at most 4 media attachments per post", exit_code=2)
     reply_id = normalize_tweet_id(reply_to) if reply_to else None
@@ -324,8 +395,11 @@ def delete(config: AppConfig, *, target: str) -> CommandResult:
 def like(config: AppConfig, *, target: str) -> CommandResult:
     tweet_id = normalize_tweet_id(target)
     client = _client(config)
-    client.like_tweet(tweet_id)
-    return _ok("x.like", {"liked": True, "id": tweet_id})
+    already = client.like_tweet(tweet_id)
+    data: dict[str, Any] = {"liked": True, "id": tweet_id}
+    if already:
+        data["already_done"] = True
+    return _ok("x.like", data)
 
 
 def unlike(config: AppConfig, *, target: str) -> CommandResult:
@@ -338,8 +412,11 @@ def unlike(config: AppConfig, *, target: str) -> CommandResult:
 def retweet(config: AppConfig, *, target: str) -> CommandResult:
     tweet_id = normalize_tweet_id(target)
     client = _client(config)
-    client.retweet(tweet_id)
-    return _ok("x.retweet", {"retweeted": True, "id": tweet_id})
+    already = client.retweet(tweet_id)
+    data: dict[str, Any] = {"retweeted": True, "id": tweet_id}
+    if already:
+        data["already_done"] = True
+    return _ok("x.retweet", data)
 
 
 def unretweet(config: AppConfig, *, target: str) -> CommandResult:
@@ -352,8 +429,11 @@ def unretweet(config: AppConfig, *, target: str) -> CommandResult:
 def bookmark(config: AppConfig, *, target: str) -> CommandResult:
     tweet_id = normalize_tweet_id(target)
     client = _client(config)
-    client.bookmark_tweet(tweet_id)
-    return _ok("x.bookmark", {"bookmarked": True, "id": tweet_id})
+    already = client.bookmark_tweet(tweet_id)
+    data: dict[str, Any] = {"bookmarked": True, "id": tweet_id}
+    if already:
+        data["already_done"] = True
+    return _ok("x.bookmark", data)
 
 
 def unbookmark(config: AppConfig, *, target: str) -> CommandResult:

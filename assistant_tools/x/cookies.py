@@ -194,8 +194,11 @@ def _ws_cdp_call(
             del rx[:n]
             return out
 
+        fragments = bytearray()
+        frag_opcode: int | None = None
         while True:
             b0, b1 = read_exact(2)
+            fin = bool(b0 & 0x80)
             opcode = b0 & 0x0F
             is_masked = bool(b1 & 0x80)
             plen = b1 & 0x7F
@@ -210,20 +213,36 @@ def _ws_cdp_call(
             if opcode == 0x8:
                 raise RuntimeError("CDP WebSocket closed by browser")
             if opcode == 0x9:
-                # Send pong frame
+                # Control frames (ping) may arrive between fragmented data frames.
                 pong = bytearray([0x8A, 0x80 | min(len(data), 125)])
                 pmask = os.urandom(4)
                 pong.extend(pmask)
                 pong.extend(bytes(b ^ pmask[i % 4] for i, b in enumerate(data[:125])))
                 sock.sendall(bytes(pong))
                 continue
+            if opcode == 0xA:
+                # Ignore unsolicited pong frames.
+                continue
             if opcode in (0x1, 0x2):
-                msg = json.loads(data.decode("utf-8"))
-                if isinstance(msg, dict) and msg.get("id") == 1:
-                    if "error" in msg:
-                        raise RuntimeError(f"CDP RPC error: {msg['error']}")
-                    result = msg.get("result")
-                    return result if isinstance(result, dict) else {}
+                fragments = bytearray(data)
+                frag_opcode = opcode
+            elif opcode == 0x0 and frag_opcode is not None:
+                fragments.extend(data)
+            else:
+                continue
+
+            if not fin:
+                continue
+
+            payload_bytes = bytes(fragments)
+            fragments.clear()
+            frag_opcode = None
+            msg = json.loads(payload_bytes.decode("utf-8"))
+            if isinstance(msg, dict) and msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP RPC error: {msg['error']}")
+                result = msg.get("result")
+                return result if isinstance(result, dict) else {}
     finally:
         sock.close()
 

@@ -387,3 +387,272 @@ def test_post_input_validation_and_unsigned_write_fail_closed(
     with pytest.raises(x_errors.XError) as e_unsigned:
         client._build_headers("https://x.com/i/api/graphql/abc/CreateTweet", "POST")
     assert e_unsigned.value.error_type == "x_unsigned_write_refused"
+
+
+def test_normalize_list_id_and_explore_news_url_encoding() -> None:
+    assert x_parser.normalize_list_id("1210679687694995459") == "1210679687694995459"
+    assert (
+        x_parser.normalize_list_id("https://x.com/i/lists/1210679687694995459?s=20")
+        == "1210679687694995459"
+    )
+    with pytest.raises(x_errors.XError):
+        x_parser.normalize_list_id("https://x.com/home")
+
+    stories = x_parser.parse_explore_news(
+        [
+            {
+                "entries": [
+                    {
+                        "content": {
+                            "itemContent": {
+                                "name": "NixOS 26.05 & Flakes",
+                                "trend_url": {"url": "twitter://search?q=x"},
+                            }
+                        }
+                    }
+                ]
+            }
+        ]
+    )
+    assert len(stories) == 1
+    assert stories[0]["url"] == "https://x.com/search?q=NixOS%2026.05%20%26%20Flakes"
+
+
+def test_tweet_text_expands_urls_strips_media_tco_and_formats_iso_date() -> None:
+    raw = {
+        "rest_id": "555",
+        "core": {
+            "user_results": {
+                "result": {
+                    "rest_id": "77",
+                    "core": {"screen_name": "alice", "name": "Alice"},
+                    "legacy": {},
+                }
+            }
+        },
+        "legacy": {
+            "full_text": "Check https://t.co/link1 out https://t.co/pic1",
+            "created_at": "Sun Dec 27 00:30:00 +0000 2026",
+            "entities": {
+                "urls": [{"url": "https://t.co/link1", "expanded_url": "https://nixos.org"}]
+            },
+            "extended_entities": {
+                "media": [
+                    {
+                        "type": "photo",
+                        "url": "https://t.co/pic1",
+                        "media_url_https": "https://pbs.twimg.com/media/demo.jpg",
+                    }
+                ]
+            },
+        },
+    }
+    parsed = x_parser.parse_tweet_result(raw)
+    assert parsed is not None
+    assert parsed["created_at"] == "2026-12-27T00:30:00Z"
+    assert parsed["text"] == "Check https://nixos.org out"
+    assert parsed["urls"] == ["https://nixos.org"]
+    assert parsed["media"][0]["url"] == "https://pbs.twimg.com/media/demo.jpg"
+
+    # Profile website prefers profile_bio.entities.url expanded_url over raw t.co
+    user_parsed = x_parser.parse_user_result(
+        {
+            "rest_id": "783214",
+            "core": {"screen_name": "X", "name": "X", "created_at": "Tue Feb 20 14:35:54 +0000 2007"},
+            "website": {"url": "https://t.co/short"},
+            "profile_bio": {
+                "description": "bio",
+                "entities": {"url": {"urls": [{"expanded_url": "https://x.com"}]}},
+            },
+            "legacy": {},
+        },
+        full=True,
+    )
+    assert user_parsed is not None
+    assert user_parsed["website"] == "https://x.com"
+    assert user_parsed["created_at"] == "2007-02-20T14:35:54Z"
+
+
+def test_cdp_websocket_handles_fragmented_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify RFC 6455 fragmented continuation frames + interleaved ping."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def _frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
+        out = bytearray([(0x80 if fin else 0x00) | opcode])
+        if len(payload) < 126:
+            out.append(len(payload))
+        else:
+            out.append(126)
+            out.extend(struct.pack("!H", len(payload)))
+        out.extend(payload)
+        return bytes(out)
+
+    def serve() -> None:
+        for _ in range(2):
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(4096)
+                first_line = data.splitlines()[0].decode("latin-1")
+                if "GET /json/version " in first_line:
+                    body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/frag"}).encode()
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode()
+                        + b"\r\n\r\n"
+                        + body
+                    )
+                elif "GET /devtools/browser/frag " in first_line:
+                    conn.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n"
+                    )
+                    hdr = conn.recv(2)
+                    plen = hdr[1] & 0x7F
+                    if plen == 126:
+                        plen = struct.unpack("!H", conn.recv(2))[0]
+                    mask = conn.recv(4)
+                    raw = conn.recv(plen)
+                    req = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(raw)).decode())
+                    reply = json.dumps(
+                        {
+                            "id": req["id"],
+                            "result": {
+                                "cookies": [
+                                    {"domain": ".x.com", "name": "auth_token", "value": "frag_tok"},
+                                    {"domain": ".x.com", "name": "ct0", "value": "frag_ct0"},
+                                ]
+                            },
+                        }
+                    ).encode("utf-8")
+                    mid = len(reply) // 2
+                    conn.sendall(_frame(0x1, reply[:mid], fin=False))
+                    conn.sendall(_frame(0x9, b"hi", fin=True))
+                    # Drain client pong
+                    ph = conn.recv(2)
+                    conn.recv(4 + (ph[1] & 0x7F))
+                    conn.sendall(_frame(0x0, reply[mid:], fin=True))
+        srv.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    cookies = x_cookies.fetch_cookies_from_cdp(f"http://127.0.0.1:{port}")
+    t.join(timeout=3)
+    assert cookies["auth_token"] == "frag_tok"
+    assert cookies["ct0"] == "frag_ct0"
+
+
+def test_tweet_detail_replies_zero_and_ancestors_split(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class FakeCffi:
+        def Session(self, **kwargs: Any) -> object:
+            return object()
+
+    monkeypatch.setattr(
+        x_client,
+        "_import_x_deps",
+        lambda: (FakeCffi(), object(), object(), lambda: {}, lambda response: None),
+    )
+    bundle = x_cookies.XCookieBundle(auth_token="t", ct0="c", cookie_string="auth_token=t; ct0=c", source="env")
+    client = x_client.XClient(XConfig(cookies_path=str(tmp_path / "c.json")), cookies=bundle)
+
+    sample = [
+        {"id": "100", "text": "parent"},
+        {"id": "200", "text": "focal"},
+        {"id": "300", "text": "reply1"},
+        {"id": "400", "text": "reply2"},
+    ]
+    monkeypatch.setattr(client, "_fetch_timeline", lambda *a, **kw: (sample, "CUR"))
+
+    focal0, anc0, rep0, cur0 = client.fetch_tweet_detail("200", replies_limit=0)
+    assert focal0 and focal0["id"] == "200"
+    assert [a["id"] for a in anc0] == ["100"]
+    assert rep0 == []
+    assert cur0 is None
+
+    focal1, anc1, rep1, cur1 = client.fetch_tweet_detail("200", replies_limit=1)
+    assert focal1 and focal1["id"] == "200"
+    assert [a["id"] for a in anc1] == ["100"]
+    assert [r["id"] for r in rep1] == ["300"]
+    assert cur1 == "CUR"
+
+
+def test_lists_stops_when_no_new_items_and_already_done_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class FakeCffi:
+        def Session(self, **kwargs: Any) -> object:
+            return object()
+
+    monkeypatch.setattr(
+        x_client,
+        "_import_x_deps",
+        lambda: (FakeCffi(), object(), object(), lambda: {}, lambda response: None),
+    )
+    bundle = x_cookies.XCookieBundle(auth_token="t", ct0="c", cookie_string="auth_token=t; ct0=c", source="env")
+    cfg = XConfig(cookies_path=str(tmp_path / "c.json"), write_delay_min_seconds=0.0, write_delay_max_seconds=0.0)
+    client = x_client.XClient(cfg, cookies=bundle)
+
+    calls = 0
+
+    def fake_get(op: str, variables: dict[str, Any], features: dict[str, bool], *a: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        items = (
+            [{"item": {"itemContent": {"list": {"id_str": "1", "name": "Dev"}}}}]
+            if calls == 1
+            else []
+        )
+        return {
+            "data": {
+                "viewer": {
+                    "list_management_timeline": {
+                        "timeline": {
+                            "instructions": [
+                                {
+                                    "entries": [
+                                        {"entryId": "owned-subscribed-list-module-0", "content": {"items": items}},
+                                        {"content": {"cursorType": "Bottom", "value": f"CUR_{calls}"}},
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+
+    monkeypatch.setattr(client, "_graphql_get", fake_get)
+    lists = client.fetch_lists()
+    assert len(lists) == 1
+    assert calls == 2  # stops immediately after first empty page instead of 5
+
+    # Idempotent like on x_already_done (code 139) + honest exit_code=3 on raw XError
+    err139 = x_errors.classify_x_error_code(139, "Already favorited")
+    assert err139.error_type == "x_already_done"
+    assert err139.exit_code == 3
+
+    monkeypatch.setattr(client, "_graphql_post", lambda *a, **kw: (_ for _ in ()).throw(err139))
+    assert client.like_tweet("123") is True
+
+
+def test_detect_media_mime_magic_bytes_and_post_text_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    png_no_ext = tmp_path / "blob"
+    png_no_ext.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    assert x_client._detect_media_mime(png_no_ext) == "image/png"
+
+    parser = build_parser()
+    args_media_only = parser.parse_args(["x", "post", "--media", str(png_no_ext)])
+    assert args_media_only.text == ""
+    assert args_media_only.media == [png_no_ext]
+
+    args_likes_alias = parser.parse_args(["x", "likes", "--limit", "5"])
+    assert args_likes_alias.x_command == "likes"
+    assert args_likes_alias.target is None
+
+    args_people = parser.parse_args(["x", "search", "nixos", "--tab", "people"])
+    assert args_people.tab == "people"
+
+    args_ut = parser.parse_args(["x", "user-tweets", "@X", "--include-replies", "--no-retweets"])
+    assert args_ut.include_replies is True
+    assert args_ut.no_retweets is True

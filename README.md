@@ -548,12 +548,16 @@ kit x me
 ```bash
 kit x feed --type following --limit 20
 kit x search "nixos" --tab latest --limit 10
+kit x search "nixos" --tab people --limit 10
 kit x tweet https://x.com/user/status/1234567890 --replies 20
+kit x tweet 1234567890 --replies 0
 kit x user @handle
-kit x user-tweets @handle --limit 20
+kit x user-tweets @handle --no-retweets --limit 20
+kit x user-tweets @handle --include-replies --limit 20
+kit x likes --limit 20
 kit x bookmarks --limit 20
 kit x lists
-kit x list-tweets 123456789 --limit 20
+kit x list-tweets https://x.com/i/lists/123456789 --limit 20
 kit x news --limit 15
 ```
 
@@ -561,6 +565,8 @@ kit x news --limit 15
 
 ```bash
 kit x post "Hello world"
+kit x post --text-file ./draft.txt
+kit x post --media ./pic.png
 kit x post "Reply text" --reply-to https://x.com/user/status/1234567890
 kit x post "Quoted take" --quote 1234567890 --media ./pic.png
 kit x delete 1234567890
