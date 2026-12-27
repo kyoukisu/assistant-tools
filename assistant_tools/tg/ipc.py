@@ -24,10 +24,20 @@ SAFE_PEER_PREFIX: str = "safe_peer:"
 def _runtime_dir() -> Path:
     """Private per-user directory: $XDG_RUNTIME_DIR/kit-tg, else $TMPDIR/kit-tg-<uid>."""
     candidates: list[Path] = []
+    uid: int = os.getuid()
     xdg: str | None = os.environ.get("XDG_RUNTIME_DIR")
     if xdg and os.path.isdir(xdg):
         candidates.append(Path(xdg) / "kit-tg")
-    candidates.append(Path(tempfile.gettempdir()) / f"kit-tg-{os.getuid()}")
+    run_user = Path(f"/run/user/{uid}")
+    if run_user.is_dir():
+        try:
+            if os.lstat(run_user).st_uid == uid:
+                candidate = run_user / "kit-tg"
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        except OSError:
+            pass
+    candidates.append(Path(tempfile.gettempdir()) / f"kit-tg-{uid}")
     base: Path = candidates[-1]
     for candidate in candidates:
         try:

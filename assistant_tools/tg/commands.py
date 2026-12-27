@@ -791,6 +791,267 @@ async def send_file(
         )
 
 
+_VIDEO_SUFFIXES: tuple[str, ...] = (".mp4", ".mkv", ".avi", ".mov", ".webm")
+_MEDIA_UPLOAD_SEMS: dict[int, asyncio.Semaphore] = {}
+
+
+def _media_upload_semaphore() -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    sem = _MEDIA_UPLOAD_SEMS.get(loop_id)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _MEDIA_UPLOAD_SEMS[loop_id] = sem
+    return sem
+
+
+def _probe_video_sync(path: Path) -> tuple[bool, float, int, int]:
+    import json as _json
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,duration:format=duration",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return False, 0.0, 0, 0
+    try:
+        info = _json.loads(probe.stdout)
+    except ValueError:
+        return False, 0.0, 0, 0
+    has_audio = False
+    width = 0
+    height = 0
+    duration = 0.0
+    for stream in info.get("streams") or ():
+        ctype = stream.get("codec_type")
+        if ctype == "audio":
+            has_audio = True
+        elif ctype == "video" and not width:
+            width = int(stream.get("width") or 0)
+            height = int(stream.get("height") or 0)
+            try:
+                duration = float(stream.get("duration") or 0.0)
+            except (TypeError, ValueError):
+                duration = 0.0
+    if duration <= 0.0:
+        try:
+            duration = float((info.get("format") or {}).get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+    return has_audio, max(0.0, duration), width, height
+
+
+def _extract_video_thumb_sync(path: Path, duration: float = 0.0) -> bytes | None:
+    # Extract a <=320px JPEG thumbnail for Telegram video preview.
+    seek_s = min(max(0.0, duration * 0.15), 2.0) if duration > 1.0 else 0.0
+    vf = "scale='if(gte(iw,ih),min(320,iw),-2)':'if(gte(iw,ih),-2,min(320,ih))'"
+    for ss in ([seek_s, 0.0] if seek_s > 0.0 else [0.0]):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{ss:.2f}",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf,
+                    "-q:v",
+                    "4",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout) <= 200 * 1024:
+                return proc.stdout
+        except Exception:
+            continue
+    return None
+
+
+def _prepare_video_upload_sync(
+    input_path: Path, force_video: bool
+) -> tuple[Path, Path | None, tuple[float, int, int] | None]:
+    if input_path.suffix.lower() not in _VIDEO_SUFFIXES:
+        return input_path, None, None
+    has_audio, duration, width, height = _probe_video_sync(input_path)
+    meta = (duration, width, height) if width > 0 and height > 0 else None
+    if not force_video or has_audio:
+        return input_path, None, meta
+    tmp = tempfile.NamedTemporaryFile(suffix=f"_{input_path.name}", delete=False)
+    tmp.close()
+    tmp_path = Path(tmp.name)
+    try:
+        ff_result = subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(input_path),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+        if ff_result.returncode == 0:
+            return tmp_path, tmp_path, meta
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    tmp_path.unlink(missing_ok=True)
+    return input_path, None, meta
+
+
+async def _upload_file_fast(
+    client: TelegramClient, path: Path, *, workers: int = 4
+) -> Any:
+    import hashlib as _hashlib
+    from telethon import helpers as _tl_helpers
+    from telethon.tl import functions as _tl_functions
+    from telethon.tl import types as _tl_types
+
+    file_size = path.stat().st_size
+    part_size = int(utils.get_appropriated_part_size(file_size) * 1024)
+    if file_size <= part_size or workers <= 1:
+        return await client.upload_file(str(path))
+
+    is_big = file_size > 10 * 1024 * 1024
+    part_count = (file_size + part_size - 1) // part_size
+    file_id = _tl_helpers.generate_random_long()
+    file_name = path.name
+    hash_md5 = _hashlib.md5() if not is_big else None
+    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=max(2, workers))
+
+    async def _worker() -> None:
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            part_index, chunk = item
+            req = (
+                _tl_functions.upload.SaveBigFilePartRequest(
+                    file_id, part_index, part_count, chunk
+                )
+                if is_big
+                else _tl_functions.upload.SaveFilePartRequest(
+                    file_id, part_index, chunk
+                )
+            )
+            ok = await client(req)
+            if not ok:
+                raise RuntimeError(f"Failed to upload file part {part_index}.")
+
+    worker_count = min(workers, part_count)
+    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        with path.open("rb") as fh:
+            for part_index in range(part_count):
+                chunk = await asyncio.to_thread(fh.read, part_size)
+                if not chunk:
+                    raise ValueError(f"Unexpected EOF reading {path} at part {part_index}")
+                if hash_md5 is not None:
+                    hash_md5.update(chunk)
+                # Abort early if any sender already failed.
+                for t in tasks:
+                    if t.done():
+                        t.result()
+                await queue.put((part_index, chunk))
+        for _ in tasks:
+            await queue.put(None)
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    if is_big:
+        return _tl_types.InputFileBig(file_id, part_count, file_name)
+    assert hash_md5 is not None
+    return _tl_types.InputFile(file_id, part_count, file_name, md5_checksum=hash_md5.hexdigest())
+
+
+async def _build_uploaded_media(
+    client: TelegramClient,
+    upload_path: Path,
+    orig_path: Path,
+    video_meta: tuple[float, int, int] | None,
+    *,
+    workers: int = 4,
+) -> Any:
+    import mimetypes as _mimetypes
+    from telethon.tl import types as _tl_types
+
+    if utils.is_image(str(upload_path)):
+        return str(upload_path)
+    is_video = orig_path.suffix.lower() in _VIDEO_SUFFIXES
+    if not is_video and upload_path.stat().st_size < 2 * 1024 * 1024:
+        return str(upload_path)
+    handle = await _upload_file_fast(client, upload_path, workers=workers)
+    thumb_handle: Any = None
+    if is_video:
+        dur = video_meta[0] if video_meta is not None else 0.0
+        thumb_bytes = await asyncio.to_thread(_extract_video_thumb_sync, upload_path, dur)
+        if thumb_bytes:
+            thumb_handle = await client.upload_file(thumb_bytes, file_name="thumb.jpg")
+    mime_type = _mimetypes.guess_type(orig_path.name)[0] or (
+        "video/mp4" if is_video else "application/octet-stream"
+    )
+    attrs: list[Any] = [_tl_types.DocumentAttributeFilename(file_name=orig_path.name)]
+    if is_video and video_meta is not None:
+        duration, width, height = video_meta
+        attrs.insert(
+            0,
+            _tl_types.DocumentAttributeVideo(
+                duration=duration,
+                w=width,
+                h=height,
+                supports_streaming=True,
+            ),
+        )
+    return _tl_types.InputMediaUploadedDocument(
+        file=handle,
+        mime_type=mime_type,
+        attributes=attrs,
+        thumb=thumb_handle,
+        force_file=False,
+        nosound_video=True if is_video else None,
+    )
+
+
 async def send_media(
     config: ResolvedTgConfig,
     peer: str,
@@ -801,81 +1062,42 @@ async def send_media(
     force_video: bool = False,
 ) -> CommandResult:
     input_path: Path = _ensure_local_file(path_value)
-    upload_path: Path = input_path
-    tmp_path: Path | None = None
-    is_video: bool = force_video and input_path.suffix.lower() in (
-        ".mp4",
-        ".mkv",
-        ".avi",
-        ".mov",
-        ".webm",
+    upload_path, tmp_path, video_meta = await asyncio.to_thread(
+        _prepare_video_upload_sync, input_path, force_video
     )
-
-    if is_video:
-        probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-i", str(input_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        has_audio: bool = "Audio:" in probe.stderr
-        if not has_audio:
-            tmp = tempfile.NamedTemporaryFile(suffix=f"_{input_path.name}", delete=False)
-            tmp.close()
-            tmp_path = Path(tmp.name)
-            ff_result = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(input_path),
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "anullsrc=r=44100:cl=mono",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-shortest",
-                    str(tmp_path),
-                ],
-                capture_output=True,
-                timeout=120,
-            )
-            if ff_result.returncode == 0:
-                upload_path = tmp_path
-            else:
-                tmp_path.unlink(missing_ok=True)
-                tmp_path = None
-
-    async with telegram_client(config) as client:
-        entity: Any = await _resolve_peer_entity(client, peer)
-        message: Any = await client.send_file(
-            entity,
-            str(upload_path),
-            caption=caption,
-            reply_to=reply_to_message_id,
-            force_document=False,
-            supports_streaming=True,
-        )
+    try:
+        async with _media_upload_semaphore():
+            async with telegram_client(config) as client:
+                entity: Any = await _resolve_peer_entity(client, peer)
+                media_arg: Any = await _build_uploaded_media(
+                    client, upload_path, input_path, video_meta, workers=4
+                )
+                message: Any = await client.send_file(
+                    entity,
+                    media_arg,
+                    caption=caption,
+                    reply_to=reply_to_message_id,
+                    force_document=False,
+                    supports_streaming=True,
+                )
+                return _ok(
+                    "tg.send-media",
+                    {
+                        "path": str(input_path),
+                        "message": normalize_message(message, chat_entity=entity, full=full),
+                    },
+                    {
+                        "peer": peer,
+                        "path": str(input_path),
+                        "caption": caption,
+                        "reply_to_message_id": reply_to_message_id,
+                        "profile": config.profile,
+                        "full": full,
+                    },
+                )
+    finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-        return _ok(
-            "tg.send-media",
-            {
-                "path": str(input_path),
-                "message": normalize_message(message, chat_entity=entity, full=full),
-            },
-            {
-                "peer": peer,
-                "path": str(input_path),
-                "caption": caption,
-                "reply_to_message_id": reply_to_message_id,
-                "profile": config.profile,
-                "full": full,
-            },
-        )
 
 
 async def send_voice(
@@ -968,79 +1190,73 @@ async def send_album(
     full: bool,
     force_video: bool = False,
 ) -> CommandResult:
+    from telethon.tl import functions as _tl_functions
+    from telethon.tl import types as _tl_types
+
     input_paths: list[Path] = [_ensure_local_file(p) for p in paths]
-    upload_paths: list[Path] = []
+    prepared_items: list[tuple[Path, Path, tuple[float, int, int] | None]] = []
     temp_files: list[Path] = []
-
-    if force_video:
+    try:
         for p in input_paths:
-            if p.suffix.lower() in (".mp4", ".mkv", ".avi", ".mov", ".webm"):
-                probe = subprocess.run(
-                    ["ffprobe", "-v", "error", "-i", str(p)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                if "Audio:" not in probe.stderr:
-                    tmp = tempfile.NamedTemporaryFile(suffix=f"_{p.name}", delete=False)
-                    tmp.close()
-                    tmp_path = Path(tmp.name)
-                    ff_result = subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-y",
-                            "-i",
-                            str(p),
-                            "-f",
-                            "lavfi",
-                            "-i",
-                            "anullsrc=r=44100:cl=mono",
-                            "-c:v",
-                            "copy",
-                            "-c:a",
-                            "aac",
-                            "-shortest",
-                            str(tmp_path),
-                        ],
-                        capture_output=True,
-                        timeout=120,
-                    )
-                    if ff_result.returncode == 0:
-                        upload_paths.append(tmp_path)
-                        temp_files.append(tmp_path)
-                    else:
-                        tmp_path.unlink(missing_ok=True)
-                        upload_paths.append(p)
-                    continue
-            upload_paths.append(p)
-    else:
-        upload_paths = input_paths
+            up, tf, meta = await asyncio.to_thread(_prepare_video_upload_sync, p, force_video)
+            prepared_items.append((up, p, meta))
+            if tf is not None:
+                temp_files.append(tf)
 
-    async with telegram_client(config) as client:
-        entity: Any = await _resolve_peer_entity(client, peer)
-        messages: Any = await client.send_file(
-            entity,
-            [str(p) for p in upload_paths],
-            caption=caption,
-            reply_to=reply_to_message_id,
-        )
-        items: list[dict[str, Any]] = []
-        for msg in messages if isinstance(messages, list) else [messages]:
-            items.append(normalize_message(msg, chat_entity=entity, full=full))
+        async with _media_upload_semaphore():
+            async with telegram_client(config) as client:
+                entity: Any = await _resolve_peer_entity(client, peer)
+                input_entity: Any = await client.get_input_entity(entity)
+                file_sem = asyncio.Semaphore(2)
+
+                async def _upload_one(
+                    up: Path, orig: Path, meta: tuple[float, int, int] | None
+                ) -> Any:
+                    async with file_sem:
+                        media = await _build_uploaded_media(
+                            client, up, orig, meta, workers=3
+                        )
+                        if isinstance(media, _tl_types.InputMediaUploadedDocument):
+                            r = await client(
+                                _tl_functions.messages.UploadMediaRequest(
+                                    input_entity, media=media
+                                )
+                            )
+                            return utils.get_input_media(
+                                r.document, supports_streaming=True
+                            )
+                        return media
+
+                ready_media: list[Any] = list(
+                    await asyncio.gather(
+                        *(_upload_one(up, orig, meta) for up, orig, meta in prepared_items)
+                    )
+                )
+                messages: Any = await client.send_file(
+                    entity,
+                    ready_media,
+                    caption=caption,
+                    reply_to=reply_to_message_id,
+                    supports_streaming=True,
+                )
+                items: list[dict[str, Any]] = []
+                for msg in messages if isinstance(messages, list) else [messages]:
+                    items.append(normalize_message(msg, chat_entity=entity, full=full))
+                return _ok(
+                    "tg.send-album",
+                    {"messages": items},
+                    {
+                        "peer": peer,
+                        "paths": [str(p) for p in input_paths],
+                        "caption": caption,
+                        "reply_to_message_id": reply_to_message_id,
+                        "profile": config.profile,
+                        "full": full,
+                    },
+                )
+    finally:
         for tf in temp_files:
             tf.unlink(missing_ok=True)
-        return _ok(
-            "tg.send-album",
-            {"messages": items},
-            {
-                "peer": peer,
-                "paths": [str(p) for p in input_paths],
-                "caption": caption,
-                "reply_to_message_id": reply_to_message_id,
-                "profile": config.profile,
-                "full": full,
-            },
-        )
 
 
 async def forward_message(

@@ -161,9 +161,66 @@ def test_socket_paths_are_per_profile_and_private(monkeypatch: Any, tmp_path: Pa
     assert ipc.socket_path("../x").parent == tmp_path / "kit-tg"
 
 
-def test_socket_dir_falls_back_without_xdg(monkeypatch: Any, tmp_path: Path) -> None:
+def test_socket_dir_prefers_run_user_without_xdg(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(ipc.tempfile, "gettempdir", lambda: str(tmp_path))
     sock = ipc.socket_path("main")
+    run_user = Path(f"/run/user/{os.getuid()}")
+    if run_user.is_dir():
+        assert sock.parent == run_user / "kit-tg"
+    else:
+        assert sock.parent == tmp_path / f"kit-tg-{os.getuid()}"
+    assert (sock.parent.stat().st_mode & 0o777) == 0o700
+
+
+def test_socket_dir_falls_back_to_tmp_without_xdg_or_run_user(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(ipc.tempfile, "gettempdir", lambda: str(tmp_path))
+    orig_is_dir = Path.is_dir
+
+    def _fake_is_dir(self: Path) -> bool:
+        if str(self).startswith("/run/user/"):
+            return False
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _fake_is_dir)
+    sock = ipc.socket_path("main")
     assert sock.parent == tmp_path / f"kit-tg-{os.getuid()}"
     assert (sock.parent.stat().st_mode & 0o777) == 0o700
+
+
+def test_daemon_run_while_connected_cancels_on_client_eof() -> None:
+    from assistant_tools.tg import daemon
+
+    async def scenario() -> None:
+        reader = asyncio.StreamReader()
+        cancelled = False
+
+        async def slow_upload() -> str:
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(60)
+                return "done"
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        async def close_soon() -> None:
+            await asyncio.sleep(0.01)
+            reader.feed_eof()
+
+        closer = asyncio.create_task(close_soon())
+        try:
+            try:
+                await daemon._run_while_connected(slow_upload(), reader)  # type: ignore[reportPrivateUsage]
+            except ConnectionResetError:
+                pass
+            else:
+                raise AssertionError("Expected ConnectionResetError on client EOF")
+        finally:
+            await closer
+        assert cancelled
+
+    asyncio.run(scenario())

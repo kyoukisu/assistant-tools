@@ -30,8 +30,32 @@ from assistant_tools.utils import AssistantToolsError
 IDLE_TIMEOUT: float = 600.0  # 10 minutes
 
 _last_activity: float = 0.0
+_active_requests: int = 0
 _pending_messages: dict[int, list[dict[str, Any]]] = {}
 _waiters: list[tuple[asyncio.Event, list[int], list[dict[str, Any] | None]]] = []
+
+
+async def _run_while_connected(coro: Any, reader: asyncio.StreamReader) -> Any:
+    # Run a long request, cancelling it immediately if the client closes its socket.
+    work = asyncio.create_task(coro)
+    eof = asyncio.create_task(reader.read(1))
+    try:
+        done, _ = await asyncio.wait((work, eof), return_when=asyncio.FIRST_COMPLETED)
+        if work in done:
+            return work.result()
+        work.cancel()
+        try:
+            await work
+        except asyncio.CancelledError:
+            pass
+        raise ConnectionResetError("client disconnected during upload")
+    finally:
+        if not eof.done():
+            eof.cancel()
+            try:
+                await eof
+            except asyncio.CancelledError:
+                pass
 
 
 def _touch() -> None:
@@ -75,7 +99,9 @@ async def handle_client(
     tg_config: ResolvedTgConfig,
     shutdown_event: asyncio.Event | None = None,
 ) -> None:
+    global _active_requests
     _touch()
+    _active_requests += 1
     try:
         data: bytes = await reader.readline()
         request: dict[str, Any] = json.loads(data.decode())
@@ -99,19 +125,37 @@ async def handle_client(
             result = {"ok": r.ok, "data": r.data, "error": r.error}
 
         elif cmd == "send_media":
-            r = await _cmds.send_media(
-                tg_config, request["peer"], request["path"],
-                request.get("caption"), request.get("reply_to"),
-                request.get("full", False),
-                request.get("force_video", False),
+            r = await _run_while_connected(
+                _cmds.send_media(
+                    tg_config, request["peer"], request["path"],
+                    request.get("caption"), request.get("reply_to"),
+                    request.get("full", False),
+                    request.get("force_video", False),
+                ),
+                reader,
+            )
+            result = {"ok": r.ok, "data": r.data, "error": r.error}
+
+        elif cmd == "send_album":
+            r = await _run_while_connected(
+                _cmds.send_album(
+                    tg_config, request["peer"], request["paths"],
+                    request.get("caption"), request.get("reply_to"),
+                    request.get("full", False),
+                    request.get("force_video", False),
+                ),
+                reader,
             )
             result = {"ok": r.ok, "data": r.data, "error": r.error}
 
         elif cmd == "send_file":
-            r = await _cmds.send_file(
-                tg_config, request["peer"], request["path"],
-                request.get("caption"), request.get("reply_to"),
-                request.get("full", False),
+            r = await _run_while_connected(
+                _cmds.send_file(
+                    tg_config, request["peer"], request["path"],
+                    request.get("caption"), request.get("reply_to"),
+                    request.get("full", False),
+                ),
+                reader,
             )
             result = {"ok": r.ok, "data": r.data, "error": r.error}
 
@@ -225,6 +269,8 @@ async def handle_client(
         except Exception:
             pass
     finally:
+        _active_requests = max(0, _active_requests - 1)
+        _touch()
         writer.close()
         await writer.wait_closed()
 
@@ -374,7 +420,7 @@ async def run_daemon(tg_config: ResolvedTgConfig) -> None:
         async def _idle_watchdog() -> None:
             while not shutdown_event.is_set():
                 await asyncio.sleep(30)
-                if _time.time() - _last_activity > IDLE_TIMEOUT:
+                if _active_requests == 0 and _time.time() - _last_activity > IDLE_TIMEOUT:
                     shutdown_event.set()
 
         print(f"socket: {sock}", flush=True)
