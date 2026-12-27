@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "assistant-tools"
 version = "0.1.0"
-description = "JSON-first CLI toolbox for search, extract, speech, video, Telegram, and ShardX"
+description = "JSON-first CLI toolbox for search, extract, speech, video, Telegram, X, and ShardX"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -21,6 +21,11 @@ dependencies = [
 music = [
   "shazamio==0.8.1",
   "audioop-lts>=0.2.1; python_version >= '3.13'",
+]
+x = [
+  "beautifulsoup4>=4.12",
+  "curl-cffi>=0.14.0",
+  "xclienttransaction>=1.0.3",
 ]
 
 [project.scripts]

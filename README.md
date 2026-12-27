@@ -18,6 +18,7 @@ Current command groups:
 - `vtt` — video to text via Supadata
 - `video` — local video/GIF or URL to frames, source metadata, contact sheet, and optional audio transcript
 - `tg` — Telegram CLI via Telethon
+- `x` — X (Twitter) CLI via user session cookies (GraphQL/REST)
 
 Command results go to stdout as JSON by default.
 
@@ -515,4 +516,60 @@ hide_password = false
 
 [tg.profiles.work]
 session_file = "~/.local/state/assistant-tools/tg/work.session"
+
+[x]
+# Optional Chromium CDP endpoint to pull fresh x.com cookies automatically
+# cdp_url = "http://127.0.0.1:9222"
+# cookies_path = "~/.config/assistant-tools/x-cookies.json"
+cookie_cache_ttl_seconds = 900
+```
+
+## X (Twitter)
+
+Install the optional `x` extra (`pip install 'assistant-tools[x]'`) or use the Nix
+flake, which bundles `curl-cffi`, `beautifulsoup4`, and `xclienttransaction`
+lazily (no startup penalty for other `kit` commands).
+
+### Authentication
+
+Provide cookies via any of:
+
+- Environment variables: `TWITTER_COOKIE_STRING` or `TWITTER_AUTH_TOKEN` + `TWITTER_CT0` (or `TWITTER_COOKIES_FILE`)
+- Chromium CDP (`[x].cdp_url = "http://127.0.0.1:9222"` or `KIT_X_CDP_URL`): `kit x` pulls `x.com` cookies via `Storage.getCookies`, caches them with `0600` permissions in `~/.config/assistant-tools/x-cookies.json`, and auto-refreshes from CDP if a request returns `401`/CSRF mismatch.
+
+```bash
+kit x auth sync
+kit x auth status
+kit x me
+```
+
+### Reading & research
+
+```bash
+kit x feed --type following --limit 20
+kit x search "nixos" --tab latest --limit 10
+kit x tweet https://x.com/user/status/1234567890 --replies 20
+kit x user @handle
+kit x user-tweets @handle --limit 20
+kit x bookmarks --limit 20
+kit x lists
+kit x list-tweets 123456789 --limit 20
+kit x news --limit 15
+```
+
+### Actions
+
+```bash
+kit x post "Hello world"
+kit x post "Reply text" --reply-to https://x.com/user/status/1234567890
+kit x post "Quoted take" --quote 1234567890 --media ./pic.png
+kit x delete 1234567890
+kit x like 1234567890
+kit x unlike 1234567890
+kit x retweet 1234567890
+kit x unretweet 1234567890
+kit x bookmark 1234567890
+kit x unbookmark 1234567890
+kit x follow @handle
+kit x unfollow @handle
 ```

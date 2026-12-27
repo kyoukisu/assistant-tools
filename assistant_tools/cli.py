@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from typing import cast
 
 import httpx
 
@@ -562,6 +563,111 @@ def build_parser() -> argparse.ArgumentParser:
     # Hidden internal command for daemon process
     tg_subparsers.add_parser("_daemon", help=argparse.SUPPRESS)
 
+    # X (Twitter) user API commands (lazy-loaded)
+    x_parser = subparsers.add_parser("x", help="X (Twitter) CLI via user session cookies")
+    x_subparsers = x_parser.add_subparsers(dest="x_command", required=True)
+
+    x_auth = x_subparsers.add_parser("auth", help="Manage and inspect X session cookies")
+    x_auth_sub = x_auth.add_subparsers(dest="x_auth_command", required=True)
+    x_auth_status = x_auth_sub.add_parser("status", help="Show cookie source, CDP state, and verify session")
+    x_auth_status.add_argument("--cdp-url", default=None, help="Override Chromium CDP URL")
+    x_auth_status.add_argument("--no-verify", action="store_true", help="Skip live X API verification")
+    x_auth_sync = x_auth_sub.add_parser("sync", help="Sync fresh x.com cookies from Chromium CDP")
+    x_auth_sync.add_argument("--cdp-url", default=None, help="Override Chromium CDP URL")
+
+    x_me = x_subparsers.add_parser("me", help="Show the currently authenticated X account")
+    x_me.add_argument("--full", action="store_true", help="Include extended profile fields")
+
+    x_feed = x_subparsers.add_parser("feed", help="Fetch home timeline (for-you or following)")
+    x_feed.add_argument("--type", dest="feed_type", choices=["for-you", "following"], default="for-you")
+    x_feed.add_argument("--limit", type=int, default=20)
+    x_feed.add_argument("--cursor", default=None)
+    x_feed.add_argument("--full", action="store_true")
+
+    x_search = x_subparsers.add_parser("search", help="Search posts on X")
+    x_search.add_argument("query", help="Search query (supports X search operators)")
+    x_search.add_argument("--tab", choices=["top", "latest", "photos", "videos", "people"], default="top")
+    x_search.add_argument("--limit", type=int, default=20)
+    x_search.add_argument("--cursor", default=None)
+    x_search.add_argument("--full", action="store_true")
+
+    x_tweet = x_subparsers.add_parser("tweet", help="Read a post, its replies, and any X Article")
+    x_tweet.add_argument("target", help="Tweet ID or x.com status URL")
+    x_tweet.add_argument("--replies", type=int, default=20, help="Max total items including focal tweet")
+    x_tweet.add_argument("--cursor", default=None)
+    x_tweet.add_argument("--full", action="store_true")
+
+    x_user = x_subparsers.add_parser("user", help="Fetch an X user profile")
+    x_user.add_argument("target", help="@handle, handle, numeric ID, or x.com profile URL")
+    x_user.add_argument("--full", action="store_true")
+
+    x_user_tweets = x_subparsers.add_parser("user-tweets", help="Fetch posts authored by a user")
+    x_user_tweets.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+    x_user_tweets.add_argument("--limit", type=int, default=20)
+    x_user_tweets.add_argument("--cursor", default=None)
+    x_user_tweets.add_argument("--full", action="store_true")
+
+    x_user_likes = x_subparsers.add_parser("user-likes", help="Fetch posts liked by a user")
+    x_user_likes.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+    x_user_likes.add_argument("--limit", type=int, default=20)
+    x_user_likes.add_argument("--cursor", default=None)
+    x_user_likes.add_argument("--full", action="store_true")
+
+    x_followers = x_subparsers.add_parser("followers", help="Fetch a user's followers")
+    x_followers.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+    x_followers.add_argument("--limit", type=int, default=20)
+    x_followers.add_argument("--cursor", default=None)
+    x_followers.add_argument("--full", action="store_true")
+
+    x_following = x_subparsers.add_parser("following", help="Fetch accounts a user follows")
+    x_following.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+    x_following.add_argument("--limit", type=int, default=20)
+    x_following.add_argument("--cursor", default=None)
+    x_following.add_argument("--full", action="store_true")
+
+    x_bookmarks = x_subparsers.add_parser("bookmarks", help="Fetch your bookmarked posts")
+    x_bookmarks.add_argument("--limit", type=int, default=20)
+    x_bookmarks.add_argument("--cursor", default=None)
+    x_bookmarks.add_argument("--full", action="store_true")
+
+    x_subparsers.add_parser("lists", help="List owned and subscribed X Lists")
+
+    x_list_tweets = x_subparsers.add_parser("list-tweets", help="Fetch posts from an X List")
+    x_list_tweets.add_argument("list_id", help="Numeric X List ID")
+    x_list_tweets.add_argument("--limit", type=int, default=20)
+    x_list_tweets.add_argument("--cursor", default=None)
+    x_list_tweets.add_argument("--full", action="store_true")
+
+    x_news = x_subparsers.add_parser("news", help="Fetch Explore News stories")
+    x_news.add_argument("--limit", type=int, default=20)
+
+    x_post = x_subparsers.add_parser("post", help="Publish a post, reply, or quote (with optional media)")
+    x_post.add_argument("text", help="Post text (>280 weighted chars routes to NoteTweet)")
+    x_post.add_argument("--reply-to", default=None, help="Tweet ID or URL to reply to")
+    x_post.add_argument("--quote", default=None, help="Tweet ID or URL to quote")
+    x_post.add_argument("--media", action="append", type=Path, default=None, help="Image/video path (repeatable, up to 4)")
+
+    x_delete = x_subparsers.add_parser("delete", help="Delete one of your own posts")
+    x_delete.add_argument("target", help="Tweet ID or status URL")
+
+    for act, desc in (
+        ("like", "Like a post"),
+        ("unlike", "Remove a like from a post"),
+        ("retweet", "Repost a post"),
+        ("unretweet", "Undo a repost"),
+        ("bookmark", "Bookmark a post"),
+        ("unbookmark", "Remove a post from bookmarks"),
+    ):
+        sp = x_subparsers.add_parser(act, help=desc)
+        sp.add_argument("target", help="Tweet ID or status URL")
+
+    for act, desc in (
+        ("follow", "Follow an X account"),
+        ("unfollow", "Unfollow an X account"),
+    ):
+        sp = x_subparsers.add_parser(act, help=desc)
+        sp.add_argument("target", help="@handle, handle, numeric ID, or profile URL")
+
     return parser
 
 
@@ -1089,7 +1195,7 @@ def _validate_video_if_needed(path: str) -> None:
     if not p.exists():
         raise AssistantToolsError(f"File not found: {path}", error_type="file_not_found")
     result = _subprocess.run(
-        ["ffprobe", "-v", "error", "-i", path, "-f", "null", "-"],
+        ["ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "csv=p=0", path],
         capture_output=True,
         text=True,
         timeout=30,
@@ -1215,10 +1321,30 @@ def _request_daemon_with_recovery(request: dict[str, Any], tg_config: Any) -> di
 
     _SOCK = _socket_path(tg_config.profile)
 
+    from assistant_tools.tg.ipc import SAFE_PEER_PREFIX as _SAFE_PEER_PREFIX
+
+    _READ_ONLY_CMDS = frozenset({
+        "ping", "history", "get", "resolve", "find_dialog",
+        "search", "media_download", "media_info", "dialogs",
+    })
+    raw_cmd = str(request.get("cmd", ""))
+    base_cmd = raw_cmd[len(_SAFE_PEER_PREFIX):] if raw_cmd.startswith(_SAFE_PEER_PREFIX) else raw_cmd
+
     resp = _asyncio.run(_daemon_request(request, _SOCK))
     error = str(resp.get("error", ""))
+    transient_eof = base_cmd in _READ_ONLY_CMDS and any(
+        needle in error for needle in ("Expecting value", "Connection reset", "Broken pipe", "EOF")
+    )
+    if not resp.get("ok") and transient_eof:
+        _t.sleep(0.15)
+        if not _SOCK.exists():
+            _ensure_daemon(tg_config)
+        if _SOCK.exists():
+            resp = _asyncio.run(_daemon_request(request, _SOCK))
+            error = str(resp.get("error", ""))
     if not resp.get("ok") and (
-        resp.get("error") == "daemon not running (no socket)" or "Connection refused" in error
+        resp.get("error") == "daemon not running (no socket)"
+        or "Connection refused" in error
     ):
         _SOCK.unlink(missing_ok=True)
         _ensure_daemon(tg_config)
@@ -1353,7 +1479,15 @@ def _daemon_middleware(args: Any, tg_config: Any) -> CommandResult | None:
                 "force_video": not getattr(args, "as_gif", False),
             }
         else:
-            return None  # Albums fall through to direct
+            request = {
+                "cmd": "send_album",
+                "peer": args.peer,
+                "paths": _paths,
+                "caption": args.caption,
+                "reply_to": args.reply_to,
+                "full": args.full,
+                "force_video": not getattr(args, "as_gif", False),
+            }
     elif cmd == "send-file":
         request = {
             "cmd": "send_file",
@@ -1767,6 +1901,119 @@ def dispatch(
             )
         if args.tg_command == "stt":
             return _run_tg_stt(args, config, tg_config)
+    if args.command == "x":
+        from assistant_tools.x import commands as x_commands
+
+        if args.x_command == "auth":
+            if args.x_auth_command == "sync":
+                return x_commands.auth_sync(config, cdp_url=args.cdp_url)
+            if args.x_auth_command == "status":
+                return x_commands.auth_status(
+                    config, cdp_url=args.cdp_url, verify=not args.no_verify
+                )
+        if args.x_command == "me":
+            return x_commands.me(config, full=args.full)
+        if args.x_command == "feed":
+            return x_commands.feed(
+                config,
+                feed_type=args.feed_type,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "search":
+            return x_commands.search(
+                config,
+                query=args.query,
+                tab=args.tab,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "tweet":
+            return x_commands.tweet(
+                config,
+                target=args.target,
+                limit=args.replies,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "user":
+            return x_commands.user(config, target=args.target, full=args.full)
+        if args.x_command == "user-tweets":
+            return x_commands.user_tweets(
+                config,
+                target=args.target,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "user-likes":
+            return x_commands.user_likes(
+                config,
+                target=args.target,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "followers":
+            return x_commands.followers(
+                config,
+                target=args.target,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "following":
+            return x_commands.following(
+                config,
+                target=args.target,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "bookmarks":
+            return x_commands.bookmarks(
+                config, limit=args.limit, cursor=args.cursor, full=args.full
+            )
+        if args.x_command == "lists":
+            return x_commands.lists(config)
+        if args.x_command == "list-tweets":
+            return x_commands.list_tweets(
+                config,
+                list_id=args.list_id,
+                limit=args.limit,
+                cursor=args.cursor,
+                full=args.full,
+            )
+        if args.x_command == "news":
+            return x_commands.news(config, limit=args.limit)
+        if args.x_command == "post":
+            return x_commands.post(
+                config,
+                text=args.text,
+                reply_to=args.reply_to,
+                quote=args.quote,
+                media=args.media,
+            )
+        if args.x_command == "delete":
+            return x_commands.delete(config, target=args.target)
+        if args.x_command == "like":
+            return x_commands.like(config, target=args.target)
+        if args.x_command == "unlike":
+            return x_commands.unlike(config, target=args.target)
+        if args.x_command == "retweet":
+            return x_commands.retweet(config, target=args.target)
+        if args.x_command == "unretweet":
+            return x_commands.unretweet(config, target=args.target)
+        if args.x_command == "bookmark":
+            return x_commands.bookmark(config, target=args.target)
+        if args.x_command == "unbookmark":
+            return x_commands.unbookmark(config, target=args.target)
+        if args.x_command == "follow":
+            return x_commands.follow(config, target=args.target)
+        if args.x_command == "unfollow":
+            return x_commands.unfollow(config, target=args.target)
     raise AssistantToolsError(
         f"Unknown command: {args.command}",
         error_type="unknown_command",
@@ -1810,9 +2057,10 @@ def main() -> None:
         result: CommandResult = dispatch(args, config, config_path)
     except AssistantToolsError as err:
         fallback_command: str = getattr(args, "command", "unknown")
+        fallback_provider: str = "x" if fallback_command == "x" else "unknown"
         result = error_result(
             command=fallback_command,
-            provider="unknown",
+            provider=fallback_provider,
             error_type=err.error_type,
             message=str(err),
             meta={"command": fallback_command},
@@ -1820,6 +2068,11 @@ def main() -> None:
         diagnostics: dict[str, Any] | None = getattr(err, "shardx_diagnostics", None)
         if isinstance(diagnostics, dict) and result.error is not None:
             result.error.update(diagnostics)
+        meta_details_fn = getattr(err, "meta_details", None)
+        if callable(meta_details_fn) and result.error is not None:
+            extra: Any = meta_details_fn()
+            if isinstance(extra, dict):
+                result.error.update(cast(dict[str, Any], extra))
         exit_code = err.exit_code
 
     if text_history:

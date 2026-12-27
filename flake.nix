@@ -15,7 +15,9 @@
       forAllSystems = f: lib.genAttrs systems (system: f system (import nixpkgs { inherit system; }));
       mkAssistantToolsPackage = pkgs:
         let
-          py = pkgs.python3Packages;
+          # Pin Python 3.13 where available: shazamio-core ships a cp313 wheel and
+          # dataclass-factory is not yet compatible with Python 3.14.
+          py = pkgs.python313Packages or pkgs.python3Packages;
 
           pythonSocks281 = py.python-socks.overridePythonAttrs (old: rec {
             version = "2.8.1";
@@ -30,6 +32,7 @@
             dependencies = [ py.async-timeout ];
             propagatedBuildInputs = [ py.async-timeout ];
             pythonImportsCheck = [ "python_socks.async_.asyncio" ];
+            doCheck = false;
           });
 
           # nixpkgs' ShazamIO recipe is marked broken and omits its Rust core.
@@ -50,9 +53,18 @@
             pythonImportsCheck = [ "shazamio_core" ];
           };
 
-          # pydub embeds ffmpeg-full paths by default, pulling desktop libraries
+          # pydub embeds ffmpeg paths by default, pulling desktop libraries
           # into an otherwise headless CLI. Use the same lean ffmpeg at runtime.
-          pydub = py.pydub.override { ffmpeg-full = pkgs.ffmpeg-headless; };
+          pydub =
+            let
+              pydubArgs = lib.functionArgs py.pydub.override;
+            in
+            if pydubArgs ? ffmpeg-full then
+              py.pydub.override { ffmpeg-full = pkgs.ffmpeg-headless; }
+            else if pydubArgs ? ffmpeg then
+              py.pydub.override { ffmpeg = pkgs.ffmpeg-headless; }
+            else
+              py.pydub;
 
           shazamio = py.buildPythonPackage {
             pname = "shazamio";
@@ -92,6 +104,19 @@
             pythonImportsCheck = [ "telethon" ];
             doCheck = false;
           };
+
+          xclienttransaction103 = py.buildPythonPackage rec {
+            pname = "xclienttransaction";
+            version = "1.0.3";
+            format = "wheel";
+            src = pkgs.fetchurl {
+              url = "https://files.pythonhosted.org/packages/fa/a1/be735112ebe49916065e6f80017b93e92fc8880789c3f4f17380db7f531a/xclienttransaction-1.0.3-py3-none-any.whl";
+              hash = "sha256:f73dd2a4b6856f98fa45f0cd26c9a0fdc0b2ceba0e79b5523cdf8aac7efc59fe";
+            };
+            propagatedBuildInputs = with py; [ beautifulsoup4 ];
+            pythonImportsCheck = [ "x_client_transaction" ];
+            doCheck = false;
+          };
         in
         py.buildPythonApplication rec {
           pname = "assistant-tools";
@@ -101,7 +126,10 @@
           build-system = with py; [ setuptools ];
           # numpy + onnxruntime run the Silero VAD that splits long STT input.
           propagatedBuildInputs = with py; [
+            beautifulsoup4
             cryptg
+            curl-cffi
+            hachoir
             httpx
             numpy
             onnxruntime
@@ -113,9 +141,10 @@
             pythonSocks281
             telethon1432
             shazamio
+            xclienttransaction103
           ];
           # Only add a PATH entry: ShazamIO remains lazily imported by the CLI.
-          makeWrapperArgs = [ "--prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless ]}" ];
+          makeWrapperArgs = [ "--prefix" "PATH" ":" "${lib.makeBinPath [ pkgs.ffmpeg-headless ]}" ];
           pythonImportsCheck = [ "assistant_tools" ];
           meta.mainProgram = "assistant-tools";
         };

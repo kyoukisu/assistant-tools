@@ -16,6 +16,7 @@ from assistant_tools.models import TgProfileConfig
 from assistant_tools.models import TtsConfig
 from assistant_tools.models import VideoConfig
 from assistant_tools.models import VttConfig
+from assistant_tools.models import XConfig
 
 
 RETIRED_TTS_KEYS: frozenset[str] = frozenset({"backend", "clean_text"})
@@ -79,6 +80,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
                 profile_data[str(key)] = value
             profile_map[str(profile_name)] = TgProfileConfig(**profile_data)
     tg_config: TgConfig = TgConfig(**tg_section, profiles=profile_map)
+    x_config: XConfig = XConfig(**_section(raw, "x"))
 
     return AppConfig(
         network=network_config,
@@ -89,6 +91,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         tts=tts_config,
         video=video_config,
         tg=tg_config,
+        x=x_config,
     )
 
 

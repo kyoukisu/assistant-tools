@@ -109,6 +109,16 @@ class TgConfig:
 
 
 @dataclass(slots=True)
+class XConfig:
+    cdp_url: str = ""
+    cookies_path: str = ""
+    cookie_cache_ttl_seconds: int = 900
+    timeout_seconds: float = 30.0
+    write_delay_min_seconds: float = 1.5
+    write_delay_max_seconds: float = 4.0
+
+
+@dataclass(slots=True)
 class AppConfig:
     network: NetworkConfig
     stt: SttConfig
@@ -118,6 +128,7 @@ class AppConfig:
     tts: TtsConfig
     video: VideoConfig
     tg: TgConfig
+    x: XConfig = field(default_factory=XConfig)
 
 
 @dataclass(slots=True)
